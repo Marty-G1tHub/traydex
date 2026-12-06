@@ -1,0 +1,22 @@
+# 字节码与虚拟环境
+__pycache__/
+*.py[cod]
+.venv/
+
+# 构建产物与程序
+build/
+dist/
+*.exe
+
+# 本机数据、日志、密钥
+*.log
+*.db
+*.sqlite
+*.sqlite3
+*.bak
+*.backup
+*.key
+*.pem
+.env
+.env.*
+preview-*.png

@@ -1,0 +1,6 @@
+APP_ID = "traydex"
+APP_NAME = "Traydex"
+APP_NAME_ZH = "徽目"
+APP_TITLE = "Traydex  徽目"
+APP_TAGLINE = "通知区里记住的图标"
+VERSION = "0.0.1"
