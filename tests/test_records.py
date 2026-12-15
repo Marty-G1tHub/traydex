@@ -370,7 +370,10 @@ class RegistryReadTests(unittest.TestCase):
 
 class GuiGuardTests(unittest.TestCase):
     def _app(self):
-        from app.gui import App
+        try:
+            from app.gui import App
+        except ModuleNotFoundError:
+            self.skipTest("tkinter is not installed")
 
         with unittest.mock.patch("app.records.load_records", return_value=[]):
             app = App()
@@ -410,6 +413,163 @@ class GuiGuardTests(unittest.TestCase):
                 self.assertIn("只有确认文件已消失的记录才可删除", info.call_args.args[1])
         finally:
             app.destroy()
+
+    def test_large_catalog_draws_one_screen(self) -> None:
+        try:
+            app = self._app()
+        except ModuleNotFoundError:
+            self.skipTest("tkinter is not installed")
+            return
+        try:
+            items = [
+                records.TrayRecord(f"k{i}", f"Name {i}", "还在", r"C:\App\a.exe", uid=str(i))
+                for i in range(3800)
+            ]
+            app.catalog.configure(width=700, height=640)
+            app.update_idletasks()
+            app.catalog.set_items(items, keep_key="k0")
+            drawn = len(app.catalog.find_all())
+            self.assertGreater(drawn, 0)
+            self.assertLess(drawn, 400)
+            self.assertEqual(app.catalog.current().key, "k0")
+            app.catalog.yview_moveto(0.9)
+            app.catalog._draw()
+            self.assertLess(len(app.catalog.find_all()), 400)
+            self.assertEqual(app.catalog.current().key, "k0")
+        finally:
+            app.destroy()
+
+
+class ScaleTests(unittest.TestCase):
+    def test_one_thousand_duplicate_paths_stat_once(self) -> None:
+        calls: list[str] = []
+
+        def stat(path):
+            calls.append(path)
+            raise FileNotFoundError(2, "missing", path)
+
+        entries = [
+            {
+                "key": f"k{i}",
+                "path_kind": winreg.REG_SZ,
+                "path": r"C:\gone\same.exe",
+                "tip_kind": winreg.REG_SZ,
+                "tip": "Same",
+            }
+            for i in range(1000)
+        ]
+        items = records.records_from_entries(entries, stat_fn=stat)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(len(items), 1000)
+        self.assertTrue(all(item.state == "已消失" for item in items))
+        self.assertTrue(all(records.can_delete(item) for item in items))
+
+    def test_refresh_checks_the_disk_again(self) -> None:
+        calls: list[str] = []
+
+        def check(path):
+            calls.append(path)
+            if len(calls) == 1:
+                raise FileNotFoundError(2, "missing", path)
+            return _file(path)
+
+        entry = {
+            "key": "a",
+            "path_kind": winreg.REG_SZ,
+            "path": r"C:\App\a.exe",
+            "tip_kind": winreg.REG_SZ,
+            "tip": "A",
+        }
+        first = records.records_from_entries([entry], stat_fn=check)
+        second = records.records_from_entries([entry], stat_fn=check)
+        self.assertEqual(first[0].state, "已消失")
+        self.assertEqual(second[0].state, "还在")
+        self.assertFalse(records.can_delete(second[0]))
+        self.assertEqual(len(calls), 2)
+
+    def test_different_missing_files_are_checked_separately(self) -> None:
+        calls: list[str] = []
+
+        def stat(path):
+            calls.append(path)
+            raise FileNotFoundError(2, "missing", path)
+
+        items = records.records_from_entries(
+            [
+                {"key": "a", "path_kind": winreg.REG_SZ, "path": r"C:\gone\a.exe"},
+                {"key": "b", "path_kind": winreg.REG_SZ, "path": r"C:\gone\b.exe"},
+            ],
+            stat_fn=stat,
+        )
+        self.assertEqual(calls, [r"C:\gone\a.exe", r"C:\gone\b.exe"])
+        self.assertEqual({item.state for item in items}, {"已消失"})
+
+    def test_cached_permission_error_stays_unknown(self) -> None:
+        calls: list[str] = []
+
+        def stat(path):
+            calls.append(path)
+            raise PermissionError(13, "denied", path)
+
+        items = records.records_from_entries(
+            [
+                {"key": "a", "path_kind": winreg.REG_SZ, "path": r"C:\secret\a.exe", "tip": "A"},
+                {"key": "b", "path_kind": winreg.REG_SZ, "path": r"C:\secret\a.exe", "tip": "B"},
+            ],
+            stat_fn=stat,
+        )
+        self.assertEqual(len(calls), 1)
+        self.assertEqual([item.state for item in items], ["未知", "未知"])
+        self.assertFalse(any(records.can_delete(item) for item in items))
+
+    def test_repeated_known_folder_is_resolved_once(self) -> None:
+        calls: list[str] = []
+
+        def lookup(text):
+            calls.append(text)
+            return r"C:\Windows\System32"
+
+        path = _GUID + r"\notepad.exe"
+        items = records.records_from_entries(
+            [
+                {"key": "a", "path_kind": winreg.REG_SZ, "path": path, "tip_kind": winreg.REG_SZ, "tip": "A"},
+                {"key": "b", "path_kind": winreg.REG_SZ, "path": path, "tip_kind": winreg.REG_SZ, "tip": "B"},
+            ],
+            stat_fn=_file,
+            folder_lookup=lookup,
+        )
+        self.assertEqual(calls, [_GUID[1:-1]])
+        self.assertEqual([item.state for item in items], ["还在", "还在"])
+
+    def test_search_blob_uses_the_visible_fields(self) -> None:
+        item = records.TrayRecord("k", "Name", "还在", r"C:\App\a.exe", uid="3", icon_guid="{g}")
+        blob = " ".join(
+            (item.name, item.path, item.list_pair(), item.state, item.uid, item.icon_guid, item.key)
+        ).casefold()
+        self.assertEqual(item.search_blob(), blob)
+        self.assertEqual(item.search_blob(), blob)
+        self.assertTrue(records.matches(item, "name", False))
+        self.assertTrue(records.matches(item, "{g}", False))
+        self.assertFalse(records.matches(item, "missing-token", False))
+
+    def test_a_thousand_times_more_rows_still_span_one_screen(self) -> None:
+        count = 38 * 1000
+        row = 56
+        height = 640
+        for top in (0, 1, 55, 56, 5600, 10000.5, row * count):
+            first, last = records.visible_row_range(top, height, row, count)
+            self.assertGreaterEqual(first, 0)
+            self.assertLessEqual(last, count)
+            self.assertLessEqual(last - first, 20)
+            self.assertGreaterEqual(count / 20, 1000)
+
+    def test_visible_range_covers_the_viewport(self) -> None:
+        row, height, count = 56, 640, 38000
+        limit = count * row
+        for top in (0, 1, 55, 56, 5600, 10000.5, limit - 10):
+            first, last = records.visible_row_range(top, height, row, count, pad=0)
+            self.assertLessEqual(first * row, top)
+            self.assertGreaterEqual(last * row, min(top + height, limit))
 
 
 class LiveRegistryTests(unittest.TestCase):

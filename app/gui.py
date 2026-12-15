@@ -173,7 +173,10 @@ class App(tk.Tk):
     def apply_filter(self) -> None:
         query = self.filter_text.get().strip()
         only_gone = bool(self.only_gone.get())
-        rows = [item for item in self.items if records.matches(item, query, only_gone)]
+        if not query and not only_gone:
+            rows = self.items
+        else:
+            rows = [item for item in self.items if records.matches(item, query, only_gone)]
         current = self.catalog.current()
         keep = current.key if current else ""
         self.catalog.set_items(rows, keep_key=keep)

@@ -10,7 +10,7 @@ import time
 import uuid
 import winreg
 from ctypes import wintypes
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 ROOT = r"Control Panel\NotifyIconSettings"
 _PNG = b"\x89PNG\r\n\x1a\n"
@@ -155,7 +155,7 @@ def snapshot_bytes(kind: int | None, value) -> bytes:
     return snapshot_png(bytes(value)) or b""
 
 
-@dataclass
+@dataclass(slots=True)
 class TrayRecord:
     key: str
     name: str
@@ -164,6 +164,26 @@ class TrayRecord:
     uid: str = ""
     icon_guid: str = ""
     snapshot: bytes = b""
+    search_text: str = field(init=False, repr=False, default="")
+
+    def search_blob(self) -> str:
+        """过滤用的文本只拼一次。空查询不会走到这里。"""
+        text = self.search_text
+        if text:
+            return text
+        text = " ".join(
+            (
+                self.name,
+                self.path,
+                self.list_pair(),
+                self.state,
+                self.uid,
+                self.icon_guid,
+                self.key,
+            )
+        ).casefold()
+        self.search_text = text
+        return text
 
     @property
     def pair(self) -> str:
@@ -201,11 +221,33 @@ class TrayRecord:
         return "\n".join(lines)
 
 
-def _record_from_entry(entry: dict, *, stat_fn, folder_lookup) -> TrayRecord:
+def _remembering(func):
+    """同一轮读取内，相同参数只调用一次。下一轮刷新会新建缓存。"""
+    cache: dict[str, tuple[bool, object]] = {}
+
+    def wrapped(value: str):
+        found = cache.get(value)
+        if found is not None:
+            ok, payload = found
+            if ok:
+                return payload
+            raise payload
+        try:
+            result = func(value)
+        except Exception as exc:
+            cache[value] = (False, exc)
+            raise
+        cache[value] = (True, result)
+        return result
+
+    return wrapped
+
+
+def _record_from_entry(entry: dict, *, stat_fn, expand) -> TrayRecord:
     key_name = str(entry.get("key") or "")
     executable = reg_text(entry.get("path_kind"), entry.get("path"))
     tooltip = reg_text(entry.get("tip_kind"), entry.get("tip")).strip()
-    view = expand_path(executable, folder_lookup=folder_lookup)
+    view = expand(executable)
     state = presence(view, stat_fn=stat_fn)
     shown = view.text or executable
     base = os.path.basename(shown) if shown else ""
@@ -222,11 +264,22 @@ def _record_from_entry(entry: dict, *, stat_fn, folder_lookup) -> TrayRecord:
 
 
 def records_from_entries(entries, *, stat_fn=os.stat, folder_lookup=known_folder) -> list[TrayRecord]:
+    stat_fn = _remembering(stat_fn)
+    folder_lookup = _remembering(folder_lookup)
+    views: dict[str, PathView] = {}
+
+    def expand(path: str) -> PathView:
+        view = views.get(path)
+        if view is None:
+            view = expand_path(path, folder_lookup=folder_lookup)
+            views[path] = view
+        return view
+
     found: list[TrayRecord] = []
     for entry in entries:
         key_name = str((entry or {}).get("key") or "")
         try:
-            found.append(_record_from_entry(entry, stat_fn=stat_fn, folder_lookup=folder_lookup))
+            found.append(_record_from_entry(entry, stat_fn=stat_fn, expand=expand))
         except Exception:
             found.append(TrayRecord(key_name, key_name or "—", "未知", ""))
     rank = {"已消失": 0, "未知": 1}
@@ -293,6 +346,29 @@ def can_delete(item: TrayRecord) -> bool:
     return item.state == "已消失"
 
 
+def visible_row_range(
+    top: float, height: int, row: int, count: int, pad: int = 2
+) -> tuple[int, int]:
+    """返回目录里应该绘制的行区间。区间外的行不在这一屏里。"""
+    if count <= 0 or row <= 0:
+        return (0, 0)
+    if top < 0:
+        top = 0.0
+    if height < 0:
+        height = 0
+    first = int(top // row) - pad
+    if first < 0:
+        first = 0
+    if first > count:
+        first = count
+    last = int((top + height) // row) + pad + 1
+    if last > count:
+        last = count
+    if last < first:
+        last = first
+    return first, last
+
+
 def selection_index(keys: list[str], keep_key: str) -> int:
     """选中的键已经不在列表里时保持未选择，不改落到另一条。"""
     if not keys:
@@ -311,18 +387,7 @@ def matches(item: TrayRecord, query: str, only_gone: bool) -> bool:
     text = (query or "").strip().casefold()
     if not text:
         return True
-    blob = " ".join(
-        (
-            item.name,
-            item.path,
-            item.list_pair(),
-            item.state,
-            item.uid,
-            item.icon_guid,
-            item.key,
-        )
-    ).casefold()
-    return text in blob
+    return text in item.search_blob()
 
 
 def _safe_key(name: str) -> bool:

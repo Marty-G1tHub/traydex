@@ -152,6 +152,7 @@ class TrayList(tk.Canvas):
     """目录行：名称 + 文件名 + 状态。"""
 
     ROW = 56
+    WINDOW = 240
 
     def __init__(self, master, on_select=None) -> None:
         super().__init__(master, bg=theme.SURFACE, highlightthickness=0, bd=0)
@@ -161,6 +162,7 @@ class TrayList(tk.Canvas):
         self._yscroll = None
         self._last_size = (0, 0)
         self._font_cache: dict = {}
+        self._ellipsis_cache: dict = {}
         self.configure(yscrollincrement=self.ROW, takefocus=True)
         self.bind("<Configure>", self._on_configure)
         self.bind("<Button-1>", self._click)
@@ -172,7 +174,12 @@ class TrayList(tk.Canvas):
     def attach_scrollbar(self, sb) -> None:
         self._yscroll = sb
         self.configure(yscrollcommand=sb.set)
-        sb.configure(command=self.yview)
+        sb.configure(command=self._on_scroll)
+
+    def _on_scroll(self, *args) -> None:
+        self.yview(*args)
+        if len(self.items) > self.WINDOW:
+            self._draw()
 
     def current(self):
         if 0 <= self.selected < len(self.items):
@@ -183,10 +190,13 @@ class TrayList(tk.Canvas):
         self.items = list(items)
         self.selected = records.selection_index([item.key for item in self.items], keep_key)
         self._draw()
+        top = float(self.canvasy(0)) if len(self.items) > self.WINDOW else None
         if self.selected >= 0:
             self._reveal()
         else:
             self.yview_moveto(0)
+        if top is not None and abs(float(self.canvasy(0)) - top) > 0.5:
+            self._draw()
         if self._on_select:
             self._on_select(self.current())
 
@@ -224,6 +234,8 @@ class TrayList(tk.Canvas):
         if steps == 0:
             steps = -1 if getattr(event, "delta", 0) > 0 else 1
         self.yview_scroll(steps, "units")
+        if len(self.items) > self.WINDOW:
+            self._draw()
         return "break"
 
     def destroy(self) -> None:
@@ -251,12 +263,17 @@ class TrayList(tk.Canvas):
                 self._on_select(self.items[self.selected])
 
     def _reveal(self) -> None:
+        if self.selected < 0:
+            return
         y0 = self.selected * self.ROW
         y1 = y0 + self.ROW
         top = self.canvasy(0)
         bot = top + max(self.winfo_height(), 1)
-        box = self.bbox("all")
-        total = float(box[3]) if box else float(y1)
+        if len(self.items) > self.WINDOW:
+            total = float(max(len(self.items) * self.ROW, int(self.winfo_height()) or 1))
+        else:
+            box = self.bbox("all")
+            total = float(box[3]) if box else float(y1)
         if total <= 0:
             return
         if y0 < top:
@@ -272,10 +289,18 @@ class TrayList(tk.Canvas):
 
     def _ellipsize(self, text: str, font, max_w: int) -> str:
         text = text or ""
+        key = (font, max_w, text)
+        cached = self._ellipsis_cache.get(key)
+        if cached is not None:
+            return cached
         if max_w <= 12:
+            self._ellipsis_cache[key] = ""
             return ""
         face = self._font(font)
         if face.measure(text) <= max_w:
+            if len(self._ellipsis_cache) > 8192:
+                self._ellipsis_cache.clear()
+            self._ellipsis_cache[key] = text
             return text
         ell = "…"
         lo, hi = 0, len(text)
@@ -286,7 +311,11 @@ class TrayList(tk.Canvas):
             else:
                 hi = mid
         cut = max(lo - 1, 0)
-        return (text[:cut] + ell) if cut else ell
+        result = (text[:cut] + ell) if cut else ell
+        if len(self._ellipsis_cache) > 8192:
+            self._ellipsis_cache.clear()
+        self._ellipsis_cache[key] = result
+        return result
 
     def _scrollregion_tuple(self) -> tuple[int, int, int, int] | None:
         try:
@@ -306,6 +335,11 @@ class TrayList(tk.Canvas):
         region = (0, 0, width, total)
         if self._scrollregion_tuple() != region:
             self.configure(scrollregion=region)
+        if count > self.WINDOW:
+            top = float(self.canvasy(0))
+            first, last = records.visible_row_range(top, view_h, self.ROW, count)
+        else:
+            first, last = 0, count
 
         status_w = 96
         left_pad = 20
@@ -315,7 +349,8 @@ class TrayList(tk.Canvas):
         pair_font = theme.font_mono(9)
         st_font = theme.font_cjk(9)
 
-        for index, item in enumerate(self.items):
+        for index in range(first, last):
+            item = self.items[index]
             y = index * self.ROW
             selected = index == self.selected
             bg = theme.SELECT if selected else theme.SURFACE
