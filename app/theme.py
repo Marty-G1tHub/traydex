@@ -1,9 +1,9 @@
-"""Verdex 视觉：纸、墨、留白。不靠渐变和装饰，靠比例与字重。"""
+"""纸、墨、留白。色值只出现在这里，界面只引用令牌名。"""
 from __future__ import annotations
 
 from tkinter import ttk
 
-# 比上一版更沉的纸，避免发灰发廉价
+# 14 色锁死。色值只许出现在这里。
 BG = "#EBE8E1"
 SURFACE = "#F6F4EE"
 INK = "#161513"
@@ -13,9 +13,62 @@ LINE = "#D4CFC5"
 HAIR = "#C9C3B8"
 ACCENT = "#243F38"
 ACCENT_SOFT = "#E3E8E5"
+ON_ACCENT = "#F4F1EA"
+ACCENT_HOVER = "#1B322C"
 UPDATE = "#8C4620"
 OK = "#3A5A47"
 SELECT = "#E4E7E1"
+
+# 尺寸令牌，与纸墨技能权威令牌表同值。
+CONTROL_H = 34
+WINDOW_W = 1220
+WINDOW_H = 760
+WINDOW_MIN_W = 980
+WINDOW_MIN_H = 600
+DETAIL_W = 300
+DETAIL_PAD = 24
+DETAIL_WRAP = DETAIL_W - DETAIL_PAD * 2
+ROW_H = 56
+ROW_NAME_Y = 18
+ROW_PAIR_Y = 40
+STATE_COL_W = 96
+SELECT_BAR_W = 3
+HOVER_BAR_W = 2
+HAIRLINE = 1
+SEARCH_W = 22
+SCROLLBAR_W = 8
+VERSION_LABEL_W = 40
+AUTO_SCAN_MS = 280
+ERROR_MAX = 90
+
+# 间距令牌。
+PAGE_PAD = 32
+HEAD_TOP = 22
+HEAD_BOTTOM = 12
+TOOL_TOP = 12
+TOOL_BOTTOM = 12
+BUSY_GAP = 10
+FOOT_TOP = 4
+FOOT_BOTTOM = 16
+LAYER_GAP = 10
+SECONDARY_GAP = 16
+ROW_PAD_L = 20
+ROW_PAD_R = 16
+BTN_X = 16
+GHOST_X = 10
+CHIP_X = 12
+TOOL_GAP = 8
+CHIP_GAP = 10
+
+# 字号令牌。
+TYPE_DISPLAY = 26
+TYPE_TITLE = 15
+TYPE_ROW_NAME = 11
+TYPE_BODY = 10
+TYPE_CAPTION = 9
+TYPE_MONO = 9
+TYPE_MONO_DETAIL = 10
+TYPE_MONO_PATH = 8
 
 
 _font_pick_cache: dict[tuple[str, ...], str] = {}
@@ -32,9 +85,9 @@ def _pick(*names: str) -> str:
     except Exception:
         available = set()
     chosen = names[-1]
-    for n in names:
-        if n in available:
-            chosen = n
+    for name in names:
+        if name in available:
+            chosen = name
             break
     _font_pick_cache[key] = chosen
     return chosen
@@ -52,8 +105,8 @@ def font_display(size: int) -> tuple:
     return (_pick("Segoe UI Light", "Segoe UI", "Microsoft YaHei UI"), size)
 
 
-def font_mono(size: int) -> tuple:
-    return (_pick("Cascadia Mono", "Consolas", "Courier New"), size)
+def font_mono(size: int, weight: str = "normal") -> tuple:
+    return (_pick("Cascadia Mono", "Consolas", "Courier New"), size, weight)
 
 
 def apply(root, style: ttk.Style | None = None) -> ttk.Style:
@@ -63,10 +116,10 @@ def apply(root, style: ttk.Style | None = None) -> ttk.Style:
         style.theme_use("clam")
     except Exception:
         pass
-    style.configure(".", background=BG, foreground=INK, font=font_cjk(10))
+    style.configure(".", background=BG, foreground=INK, font=font_cjk(TYPE_BODY))
     style.configure("TFrame", background=BG)
     style.configure("Surface.TFrame", background=SURFACE)
-    style.configure("TLabel", background=BG, foreground=INK, font=font_cjk(10))
+    style.configure("TLabel", background=BG, foreground=INK, font=font_cjk(TYPE_BODY))
     style.configure(
         "Vertical.TScrollbar",
         background=BG,
@@ -90,10 +143,10 @@ def apply(root, style: ttk.Style | None = None) -> ttk.Style:
     style.configure(
         "Quiet.Vertical.TScrollbar",
         background=HAIR,
-        troughcolor=BG,
+        troughcolor=SURFACE,
         borderwidth=0,
         relief="flat",
-        width=8,
+        width=SCROLLBAR_W,
         arrowsize=0,
     )
     return style

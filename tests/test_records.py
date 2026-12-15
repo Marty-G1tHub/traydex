@@ -4,11 +4,13 @@ from __future__ import annotations
 import os
 import stat
 import struct
+import threading
+import time
 import unittest
 import unittest.mock
 import winreg
 
-from app import records
+from app import records, theme
 
 _GUID = "{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}"
 
@@ -237,8 +239,9 @@ class EntryTests(unittest.TestCase):
 
     def test_safe_delete_removes_only_the_named_key(self) -> None:
         calls: list[str] = []
-        removed = records.delete_keys(["{11111111-1111-1111-1111-111111111111}"], deleter=calls.append)
-        self.assertEqual(removed, 1)
+        result = records.delete_keys(["{11111111-1111-1111-1111-111111111111}"], deleter=calls.append)
+        self.assertEqual(result.removed, 1)
+        self.assertEqual(result.failed, ())
         self.assertEqual(calls, ["{11111111-1111-1111-1111-111111111111}"])
 
 
@@ -369,6 +372,13 @@ class RegistryReadTests(unittest.TestCase):
 
 
 class GuiGuardTests(unittest.TestCase):
+    def _settle(self, app, timeout: float = 2.0) -> None:
+        deadline = time.time() + timeout
+        while app._busy and time.time() < deadline:
+            app.update()
+            time.sleep(0.01)
+        app.update()
+
     def _app(self):
         try:
             from app.gui import App
@@ -392,7 +402,7 @@ class GuiGuardTests(unittest.TestCase):
             app.catalog.set_items([], keep_key="k1")
             self.assertIsNone(app.catalog.current())
             self.assertEqual(app.page_name.cget("text"), "未选择")
-            self.assertEqual(app.btn_delete.cget("fg"), "#7A756C")
+            self.assertEqual(app.btn_delete.cget("fg"), theme.FAINT)
         finally:
             app.destroy()
 
@@ -409,9 +419,83 @@ class GuiGuardTests(unittest.TestCase):
                     app.delete_selected()
                 delete.assert_not_called()
                 ask.assert_not_called()
-                info.assert_called()
-                self.assertIn("只有确认文件已消失的记录才可删除", info.call_args.args[1])
+                info.assert_not_called()
+                self.assertIn("只有确认文件已消失的记录才可删除", app.status.get())
+                app.catalog._activate()
+                delete.assert_not_called()
         finally:
+            app.destroy()
+
+    def test_chip_count_and_actions_follow_the_selection(self) -> None:
+        app = self._app()
+        try:
+            gone = records.TrayRecord("g", "Gone", "已消失", r"C:\gone\a.exe")
+            here = records.TrayRecord("h", "Here", "还在", r"C:\Windows\notepad.exe")
+            self.assertEqual(app.catalog.empty_text, "尚未读取，点击「刷新」")
+            self.assertFalse(app._acts.winfo_manager())
+            app._loaded = True
+            app.items = [gone, here]
+            app.apply_filter()
+            self.assertEqual(app.chip.cget("text"), "已消失 · 1")
+            self.assertEqual(app.chip.cget("fg"), theme.MUTED)
+            self.assertEqual(app._acts.winfo_manager(), "grid")
+            app.catalog.set_items([], keep_key="missing")
+            self.assertFalse(app._acts.winfo_manager())
+            self.assertEqual(app.page_name.cget("text"), "未选择")
+            self.assertEqual(app.btn_delete.cget("fg"), theme.FAINT)
+            app.catalog.set_items([here], keep_key="h")
+            self.assertEqual(app.btn_delete.cget("fg"), theme.FAINT)
+            self.assertIn("通知区图标", app.page_meta.get("1.0", "end"))
+            app.catalog.set_items([gone], keep_key="g")
+            self.assertNotEqual(app.btn_delete.cget("fg"), theme.FAINT)
+            app.filter_text.set("no-such-icon")
+            app.only_gone.set(True)
+            app._reset_filter()
+            self.assertEqual(app.filter_text.get(), "")
+            self.assertFalse(app.only_gone.get())
+            app.items = []
+            app.apply_filter()
+            self.assertEqual(app.catalog.empty_text, "没有记住的图标")
+            self.assertEqual(app.chip.cget("text"), "已消失 · 0")
+            self.assertEqual(app.chip.cget("fg"), theme.FAINT)
+            app.items = [here]
+            app.filter_text.set("missing-token")
+            app.apply_filter()
+            self.assertEqual(app.catalog.empty_text, "没有符合条件的图标")
+            app.update_idletasks()
+            heights = (
+                app.btn_refresh.winfo_reqheight(),
+                app.chip.winfo_reqheight(),
+                app.search.winfo_reqheight(),
+            )
+            self.assertEqual(len(set(heights)), 1)
+            self.assertEqual(app._book.cget("bg"), theme.SURFACE)
+        finally:
+            app.destroy()
+
+    def test_short_window_keeps_state_above_actions(self) -> None:
+        app = self._app()
+        try:
+            item = records.TrayRecord(
+                "k",
+                "Bitdefender Endpoint Security Tools",
+                "还在",
+                r"C:\Program Files (x86)\Bitdefender\Endpoint Security\UI\EPSSecurityConsole.exe",
+                uid="32769",
+            )
+            app._loaded = True
+            app.items = [item]
+            app.geometry("1220x600+40+40")
+            app.deiconify()
+            app.apply_filter()
+            app.update()
+            self.assertTrue(app._ver.winfo_ismapped())
+            self.assertGreaterEqual(app._acts.winfo_y(), app._ver.winfo_y() + app._ver.winfo_height() - 1)
+            host = app._acts.master
+            self.assertLessEqual(app._acts.winfo_y() + app._acts.winfo_height(), host.winfo_height() + 1)
+            self.assertGreater(app.page_state.winfo_height(), 0)
+        finally:
+            app.withdraw()
             app.destroy()
 
     def test_large_catalog_draws_one_screen(self) -> None:
@@ -437,6 +521,165 @@ class GuiGuardTests(unittest.TestCase):
             self.assertLess(len(app.catalog.find_all()), 400)
             self.assertEqual(app.catalog.current().key, "k0")
         finally:
+            app.destroy()
+
+    def test_search_write_filters_without_a_key_event(self) -> None:
+        app = self._app()
+        try:
+            gone = records.TrayRecord("g", "Gone", "已消失", r"C:\gone\a.exe")
+            here = records.TrayRecord("h", "Here", "还在", r"C:\Windows\notepad.exe")
+            app._loaded = True
+            app.items = [gone, here]
+            app.apply_filter()
+            app.filter_text.set("Gone")
+            self.assertEqual([item.key for item in app.catalog.items], ["g", "h"])
+            self.assertIsNotNone(app.search._debounce)
+            time.sleep(0.12)
+            app.update()
+            self.assertEqual([item.key for item in app.catalog.items], ["g"])
+        finally:
+            app.destroy()
+
+    def test_filtered_delete_names_rows_outside_the_filter(self) -> None:
+        app = self._app()
+        try:
+            shown = records.TrayRecord("a", "Alpha", "已消失", r"C:\gone\a.exe")
+            hidden = records.TrayRecord("b", "Beta", "已消失", r"C:\gone\b.exe")
+            app._loaded = True
+            app.items = [shown, hidden]
+            app.filter_text.set("Alpha")
+            app.apply_filter()
+            seen: dict[str, str] = {}
+
+            def ask(_title, text, parent=None):
+                seen["text"] = text
+                return False
+
+            with unittest.mock.patch("app.gui.messagebox.askyesno", side_effect=ask):
+                app.delete_gone()
+            self.assertIn("全部 2 条", seen["text"])
+            self.assertIn("筛选外", seen["text"])
+            self.assertFalse(app._busy)
+        finally:
+            app.destroy()
+
+    def test_delete_selected_skips_a_file_that_came_back(self) -> None:
+        app = self._app()
+        try:
+            item = records.TrayRecord("k", "A", "已消失", r"C:\gone\a.exe")
+            app._loaded = True
+            app.items = [item]
+            app.catalog.set_items([item], keep_key="k")
+            plan = records.DeletePlan((), (("k", "还在"),))
+            with unittest.mock.patch("app.gui.messagebox.askyesno", return_value=True), unittest.mock.patch(
+                "app.gui.records.plan_deletes", return_value=plan
+            ), unittest.mock.patch("app.gui.records.delete_keys") as delete, unittest.mock.patch(
+                "app.gui.records.load_records",
+                return_value=[records.TrayRecord("k", "A", "还在", r"C:\App\a.exe")],
+            ):
+                app.delete_selected()
+                self._settle(app)
+            delete.assert_not_called()
+            self.assertIn("已跳过", app.status.get())
+            self.assertIn("还在", app.status.get())
+        finally:
+            app.destroy()
+
+    def test_delete_gone_keeps_a_key_that_came_back(self) -> None:
+        app = self._app()
+        try:
+            gone = records.TrayRecord("gone", "Gone", "已消失", r"C:\gone\a.exe")
+            back = records.TrayRecord("back", "Back", "已消失", r"C:\gone\b.exe")
+            app._loaded = True
+            app.items = [gone, back]
+            app.catalog.set_items([gone, back], keep_key="gone")
+            plan = records.DeletePlan(("gone",), (("back", "还在"),))
+            with unittest.mock.patch("app.gui.messagebox.askyesno", return_value=True), unittest.mock.patch(
+                "app.gui.records.plan_deletes", return_value=plan
+            ), unittest.mock.patch(
+                "app.gui.records.delete_keys", return_value=records.DeleteResult(1, ())
+            ) as delete, unittest.mock.patch("app.gui.records.load_records", return_value=[]):
+                app.delete_gone()
+                self._settle(app)
+            delete.assert_called_once_with(["gone"])
+            self.assertIn("已删除 1 条", app.status.get())
+            self.assertIn("跳过 1 条", app.status.get())
+        finally:
+            app.destroy()
+
+    def test_refresh_returns_while_the_disk_check_is_still_running(self) -> None:
+        app = self._app()
+        release = threading.Event()
+        try:
+            started = threading.Event()
+
+            def slow():
+                started.set()
+                if not release.wait(2):
+                    raise TimeoutError("release")
+                return []
+
+            with unittest.mock.patch("app.gui.records.load_records", side_effect=slow):
+                app.refresh()
+                self.assertTrue(app._busy)
+                self.assertTrue(started.wait(1))
+                release.set()
+                self._settle(app)
+            self.assertFalse(app._busy)
+            self.assertTrue(app._loaded)
+            self.assertEqual(app.rule.cget("bg"), theme.LINE)
+        finally:
+            release.set()
+            app.destroy()
+
+    def test_refresh_while_busy_does_not_start_another_load(self) -> None:
+        app = self._app()
+        release = threading.Event()
+        try:
+            started = threading.Event()
+            calls: list[int] = []
+
+            def slow():
+                calls.append(1)
+                started.set()
+                if not release.wait(2):
+                    raise TimeoutError("release")
+                return []
+
+            with unittest.mock.patch("app.gui.records.load_records", side_effect=slow):
+                app.refresh()
+                self.assertTrue(started.wait(1))
+                app.refresh()
+                release.set()
+                self._settle(app)
+            self.assertEqual(calls, [1])
+        finally:
+            release.set()
+            app.destroy()
+
+    def test_restart_returns_before_explorer_finishes(self) -> None:
+        app = self._app()
+        release = threading.Event()
+        try:
+            started = threading.Event()
+
+            def slow():
+                started.set()
+                if not release.wait(2):
+                    raise TimeoutError("release")
+
+            with unittest.mock.patch("app.gui.messagebox.askyesno", return_value=True), unittest.mock.patch(
+                "app.gui.records.restart_explorer", side_effect=slow
+            ):
+                app.restart_shell()
+                self.assertTrue(started.wait(1))
+                self.assertTrue(app._busy)
+                release.set()
+                self._settle(app)
+            self.assertFalse(app._busy)
+            self.assertEqual(app.status.get(), "已重开资源管理器")
+        finally:
+            release.set()
             app.destroy()
 
 
@@ -572,6 +815,279 @@ class ScaleTests(unittest.TestCase):
             self.assertGreaterEqual(last * row, min(top + height, limit))
 
 
+class VolumeTests(unittest.TestCase):
+    def test_offline_root_is_unknown_and_not_deletable(self) -> None:
+        calls: list[str] = []
+
+        def stat(path):
+            calls.append(path)
+            err = FileNotFoundError(3, "The system cannot find the path specified", path)
+            err.winerror = 3
+            raise err
+
+        view = records.PathView(r"E:\apps\traydex-missing.exe", True)
+        state = records.presence(view, stat_fn=stat, volume_ready=lambda _root: False)
+        self.assertEqual(state, "未知")
+        self.assertEqual(calls, [])
+        items = records.records_from_entries(
+            [
+                {
+                    "key": "e",
+                    "path_kind": winreg.REG_SZ,
+                    "path": r"E:\apps\traydex-missing.exe",
+                    "tip_kind": winreg.REG_SZ,
+                    "tip": "移动盘",
+                }
+            ],
+            stat_fn=stat,
+            volume_ready=lambda _root: False,
+        )
+        self.assertEqual(items[0].state, "未知")
+        self.assertFalse(records.can_delete(items[0]))
+        self.assertEqual(calls, [])
+
+    def test_missing_root_does_not_touch_the_disk(self) -> None:
+        with unittest.mock.patch("app.records.drive_type", return_value=1), unittest.mock.patch(
+            "app.records.os.stat"
+        ) as stat_fn:
+            self.assertFalse(records.drive_ready(r"Z:\\"))
+        stat_fn.assert_not_called()
+
+    def test_unreadable_root_is_not_ready(self) -> None:
+        with unittest.mock.patch("app.records.drive_type", return_value=3), unittest.mock.patch(
+            "app.records.os.stat", side_effect=OSError(21, "device not ready")
+        ):
+            self.assertFalse(records.drive_ready(r"E:\\"))
+
+    def test_winerror_3_on_a_ready_volume_is_gone(self) -> None:
+        def stat(path):
+            err = FileNotFoundError(3, "The system cannot find the path specified", path)
+            err.winerror = 3
+            raise err
+
+        view = records.PathView(r"C:\no\such\traydex-missing.exe", True)
+        self.assertEqual(
+            records.presence(view, stat_fn=stat, lstat_fn=stat, volume_ready=lambda _root: True),
+            "已消失",
+        )
+
+    def test_other_winerror_stays_unknown(self) -> None:
+        def stat(path):
+            err = FileNotFoundError(2, "not ready", path)
+            err.winerror = 21
+            raise err
+
+        view = records.PathView(r"C:\gone\a.exe", True)
+        self.assertEqual(
+            records.presence(view, stat_fn=stat, volume_ready=lambda _root: True),
+            "未知",
+        )
+
+    def test_unc_is_unknown_without_a_probe(self) -> None:
+        calls: list[str] = []
+
+        def stat(path):
+            calls.append(path)
+            err = FileNotFoundError(3, "network", path)
+            err.winerror = 3
+            raise err
+
+        view = records.PathView(r"\\server\share\app.exe", True)
+        self.assertEqual(records.presence(view, stat_fn=stat), "未知")
+        items = records.records_from_entries(
+            [{"key": "u", "path_kind": winreg.REG_SZ, "path": r"\\server\share\app.exe", "tip": "U"}],
+            stat_fn=stat,
+        )
+        self.assertEqual(items[0].state, "未知")
+        self.assertFalse(records.can_delete(items[0]))
+        self.assertEqual(calls, [])
+
+    def test_reparse_point_is_not_gone(self) -> None:
+        def missing(path):
+            err = FileNotFoundError(2, "missing", path)
+            err.winerror = 2
+            raise err
+
+        class Info:
+            st_mode = stat.S_IFREG
+            st_file_attributes = stat.FILE_ATTRIBUTE_REPARSE_POINT
+            st_reparse_tag = 0x8000001B
+
+        view = records.PathView(r"C:\Users\x\AppData\Local\Microsoft\WindowsApps\python.exe", True)
+        state = records.presence(
+            view,
+            stat_fn=missing,
+            lstat_fn=lambda _path: Info(),
+            volume_ready=lambda _root: True,
+        )
+        self.assertEqual(state, "未知")
+        self.assertFalse(records.can_delete(records.TrayRecord("k", "py", state, view.text)))
+
+    def test_one_refresh_checks_an_offline_drive_once(self) -> None:
+        roots: list[str] = []
+        probed: list[str] = []
+
+        def ready(root):
+            roots.append(root)
+            return False
+
+        def stat(path):
+            probed.append(path)
+            err = FileNotFoundError(3, "missing", path)
+            err.winerror = 3
+            raise err
+
+        items = records.records_from_entries(
+            [
+                {"key": "a", "path_kind": winreg.REG_SZ, "path": r"Z:\a.exe"},
+                {"key": "b", "path_kind": winreg.REG_SZ, "path": r"Z:\b.exe"},
+            ],
+            stat_fn=stat,
+            volume_ready=ready,
+        )
+        self.assertEqual(roots, ["Z:\\"])
+        self.assertEqual(probed, [])
+        self.assertEqual([item.state for item in items], ["未知", "未知"])
+        self.assertFalse(any(records.can_delete(item) for item in items))
+
+
+class DeletePlanTests(unittest.TestCase):
+    def test_restored_file_is_not_deleted(self) -> None:
+        def read_path(_key):
+            return r"C:\App\restored.exe"
+
+        plan = records.plan_deletes(
+            ["{key}"],
+            read_path=read_path,
+            stat_fn=_file,
+            volume_ready=lambda _root: True,
+        )
+        self.assertEqual(plan.delete, ())
+        self.assertEqual(plan.skipped, (("{key}", "还在"),))
+
+    def test_file_that_is_still_gone_can_be_deleted(self) -> None:
+        def read_path(_key):
+            return r"C:\gone\a.exe"
+
+        def missing(path):
+            err = FileNotFoundError(2, "missing", path)
+            err.winerror = 2
+            raise err
+
+        plan = records.plan_deletes(
+            ["{key}"],
+            read_path=read_path,
+            stat_fn=missing,
+            lstat_fn=missing,
+            volume_ready=lambda _root: True,
+        )
+        self.assertEqual(plan.delete, ("{key}",))
+        self.assertEqual(plan.skipped, ())
+
+    def test_only_the_key_that_came_back_is_skipped(self) -> None:
+        def read_path(key):
+            if key == "back":
+                return r"C:\App\back.exe"
+            return r"C:\gone\a.exe"
+
+        def stat(path):
+            if str(path).endswith("back.exe"):
+                return _file(path)
+            err = FileNotFoundError(2, "missing", path)
+            err.winerror = 2
+            raise err
+
+        plan = records.plan_deletes(
+            ["gone", "back"],
+            read_path=read_path,
+            stat_fn=stat,
+            lstat_fn=stat,
+            volume_ready=lambda _root: True,
+        )
+        self.assertEqual(plan.delete, ("gone",))
+        self.assertEqual(plan.skipped, (("back", "还在"),))
+
+    def test_unreadable_key_is_skipped(self) -> None:
+        def read_path(_key):
+            raise OSError("missing key")
+
+        plan = records.plan_deletes(["{key}"], read_path=read_path)
+        self.assertEqual(plan.delete, ())
+        self.assertEqual(plan.skipped, (("{key}", "未知"),))
+
+    def test_one_failure_still_reports_deletes_that_worked(self) -> None:
+        def deleter(name):
+            if name == "b":
+                raise OSError("nested")
+
+        result = records.delete_keys(["a", "b", "c"], deleter=deleter)
+        self.assertEqual(result.removed, 2)
+        self.assertEqual([name for name, _msg in result.failed], ["b"])
+
+    def test_nested_key_is_removed_child_first(self) -> None:
+        parent = records.ROOT + r"\parent"
+        order: list[str] = []
+        children = {parent: ["child"], parent + r"\child": []}
+        records._delete_tree(
+            parent,
+            list_children=lambda path: list(children.get(path, [])),
+            remove=order.append,
+        )
+        self.assertEqual(order, [parent + r"\child", parent])
+
+    def test_unsafe_child_does_not_remove_the_parent(self) -> None:
+        parent = records.ROOT + r"\parent"
+        order: list[str] = []
+        with self.assertRaises(OSError):
+            records._delete_tree(
+                parent,
+                list_children=lambda path: ["a\\b"] if path == parent else [],
+                remove=order.append,
+            )
+        self.assertEqual(order, [])
+
+
+class RestartTests(unittest.TestCase):
+    def test_console_stays_hidden_when_explorer_returns(self) -> None:
+        calls: list[tuple[str, int]] = []
+
+        def run(args, **kwargs):
+            calls.append((args[0], kwargs.get("creationflags")))
+
+            class Done:
+                stdout = b"explorer.exe\r\n" if args[0] == "tasklist" else b""
+                stderr = b""
+
+            return Done()
+
+        spawned: list = []
+        records.restart_explorer(run=run, spawn=lambda *args, **kwargs: spawned.append(kwargs), sleep=lambda _delay: None)
+        self.assertEqual(spawned, [])
+        self.assertEqual([name for name, _flag in calls], ["taskkill", "tasklist"])
+        self.assertNotEqual(records._NO_WINDOW, 0)
+        self.assertTrue(all(flag == records._NO_WINDOW for _name, flag in calls))
+
+    def test_explorer_is_started_only_if_it_stays_gone(self) -> None:
+        spawned: list[tuple[list[str], int]] = []
+
+        def run(_args, **_kwargs):
+            class Done:
+                stdout = b""
+                stderr = b""
+
+            return Done()
+
+        def spawn(args, **kwargs):
+            spawned.append((list(args), kwargs.get("creationflags")))
+
+        records.restart_explorer(run=run, spawn=spawn, sleep=lambda _delay: None)
+        self.assertEqual(spawned, [(["explorer.exe"], records._NO_WINDOW)])
+
+
+@unittest.skipUnless(
+    os.environ.get("TRAYDEX_LIVE_REGISTRY") == "1",
+    "set TRAYDEX_LIVE_REGISTRY=1 to check the live registry",
+)
 class LiveRegistryTests(unittest.TestCase):
     def test_states_match_the_disk(self) -> None:
         items = records.load_records()

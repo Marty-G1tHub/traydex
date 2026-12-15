@@ -1,4 +1,4 @@
-"""少量自绘控件，避开 ttk 的系统皮肤。"""
+"""自绘控件。颜色只引用 theme 令牌。"""
 from __future__ import annotations
 
 import tkinter as tk
@@ -7,8 +7,38 @@ from typing import Callable, Optional
 
 from . import records, theme
 
+_PRESS_MS = 90
+_SEARCH_DEBOUNCE_MS = 80
+_font_obj_cache: dict = {}
 
-class FlatButton(tk.Label):
+
+def _text_width(text: str, font_spec, widget) -> int:
+    root = widget.winfo_toplevel()
+    spec_key = tuple(font_spec) if isinstance(font_spec, (list, tuple)) else font_spec
+    key = (str(root), spec_key)
+    font = _font_obj_cache.get(key)
+    if font is not None:
+        try:
+            return font.measure(text)
+        except tk.TclError:
+            font = None
+    font = tkfont.Font(master=root, font=font_spec)
+    _font_obj_cache[key] = font
+    return font.measure(text)
+
+
+def state_color(state: str) -> str:
+    """列表、册页、状态字共用这一处颜色。"""
+    if state == "已消失":
+        return theme.UPDATE
+    if state == "还在":
+        return theme.OK
+    return theme.MUTED
+
+
+class FlatButton(tk.Frame):
+    """普通 / ghost / accent。按下后松开且指针仍在按钮内才执行。"""
+
     def __init__(
         self,
         master,
@@ -17,148 +47,423 @@ class FlatButton(tk.Label):
         *,
         accent: bool = False,
         ghost: bool = False,
+        fixed_h: Optional[int] = None,
+        base_bg: Optional[str] = None,
+        hover_fg: Optional[str] = None,
+        text_padx: Optional[int] = None,
+        anchor: str = "center",
     ) -> None:
         self._cmd = command
         self._accent = accent
         self._ghost = ghost
-        self._muted = False
-        bg = theme.ACCENT if accent else (theme.BG if ghost else theme.SURFACE)
-        fg = "#F4F1EA" if accent else theme.INK
-        self._fg = fg
-        pady = 5 if ghost else 8
-        padx = 10 if ghost else 16
+        self._enabled = True
+        self._hover = False
+        self._pressed = False
+        self._active = False
+        self._base_bg = base_bg or theme.BG
+        self._hover_fg = hover_fg
+        self._text = text
+        self._font = theme.font_cjk(theme.TYPE_CAPTION if ghost else theme.TYPE_BODY)
+        padx = text_padx if text_padx is not None else (theme.GHOST_X if ghost else theme.BTN_X)
+        self._padx = padx
+        pady = 3 if ghost else 8
         super().__init__(
             master,
+            cursor="hand2",
+            takefocus=True,
+            highlightthickness=theme.HAIRLINE,
+            highlightcolor=theme.ACCENT,
+        )
+        self._label = tk.Label(
+            self,
             text=text,
-            bg=bg,
-            fg=fg,
-            font=theme.font_cjk(9 if ghost else 10),
+            font=self._font,
             padx=padx,
             pady=pady,
-            cursor="hand2",
+            anchor=anchor,
+            takefocus=False,
         )
-        if not accent and not ghost:
-            self.configure(highlightthickness=1, highlightbackground=theme.LINE, highlightcolor=theme.LINE)
-        else:
-            self.configure(highlightthickness=0)
-        self.bind("<Button-1>", self._click)
-        self.bind("<Enter>", self._in)
-        self.bind("<Leave>", self._out)
-
-    def _in(self, _e=None) -> None:
-        if self._muted:
-            return
-        if self._accent:
-            self.configure(bg="#1B322C")
-        elif self._ghost:
-            self.configure(fg=theme.ACCENT)
-        else:
-            self.configure(bg=theme.SELECT)
-
-    def _out(self, _e=None) -> None:
-        if self._muted:
-            return
-        if self._accent:
-            self.configure(bg=theme.ACCENT)
-        elif self._ghost:
-            self.configure(fg=self._fg)
-        else:
-            self.configure(bg=theme.SURFACE)
-
-    def set_muted(self, muted: bool) -> None:
-        self._muted = muted
-        if muted:
-            self._fg = theme.MUTED
-            if self._accent:
-                self.configure(bg=theme.ACCENT_SOFT, fg=theme.MUTED, cursor="arrow")
-            else:
-                self.configure(fg=theme.FAINT, cursor="arrow")
-            return
-        self._fg = "#F4F1EA" if self._accent else theme.INK
-        if self._accent:
-            self.configure(bg=theme.ACCENT, fg=self._fg, cursor="hand2")
-        elif self._ghost:
-            self.configure(fg=theme.INK, cursor="hand2")
-        else:
-            self.configure(fg=theme.INK, cursor="hand2")
-
-    def _click(self, _e=None) -> None:
-        if self._cmd:
-            self._cmd()
-
-
-class Chip(tk.Label):
-    """轻量开关。"""
-
-    def __init__(self, master, text: str, variable: tk.BooleanVar, command=None) -> None:
-        self._var = variable
-        self._cmd = command
-        super().__init__(
-            master,
-            text=text,
-            font=theme.font_cjk(9),
-            padx=12,
-            pady=5,
-            cursor="hand2",
-        )
-        self.bind("<Button-1>", self._toggle)
-        variable.trace_add("write", lambda *_: self._paint())
+        self._label.pack(fill="both", expand=True)
+        if fixed_h is not None:
+            self.pack_propagate(False)
+            self.grid_propagate(False)
+            self.configure(height=fixed_h, width=_text_width(text, self._font, self) + padx * 2 + 2)
+        for widget in (self, self._label):
+            widget.bind("<ButtonPress-1>", self._press)
+            widget.bind("<ButtonRelease-1>", self._release)
+            widget.bind("<Enter>", self._in)
+            widget.bind("<Leave>", self._out)
+        self.bind("<FocusIn>", lambda _event: self._paint())
+        self.bind("<FocusOut>", lambda _event: self._paint())
+        self.bind("<Return>", self._key_activate)
+        self.bind("<space>", self._key_activate)
         self._paint()
 
-    def _toggle(self, _e=None) -> None:
+    def configure(self, cnf=None, **kw):  # type: ignore[override]
+        if cnf:
+            kw.update(cnf)
+        label_kw = {}
+        for key in ("text", "fg", "foreground", "font"):
+            if key in kw:
+                label_kw[key] = kw.pop(key)
+        if "text" in label_kw:
+            self._text = label_kw["text"]
+        result = super().configure(**kw) if kw else None
+        if label_kw and hasattr(self, "_label"):
+            self._label.configure(**label_kw)
+        return result
+
+    config = configure
+
+    def cget(self, key):  # type: ignore[override]
+        if key == "text":
+            return self._text
+        if key in ("fg", "foreground"):
+            return self._label.cget("fg")
+        return super().cget(key)
+
+    def set_enabled(self, enabled: bool) -> None:
+        self._enabled = bool(enabled)
+        cursor = "hand2" if self._enabled else ""
+        self.configure(takefocus=self._enabled, cursor=cursor)
+        self._label.configure(cursor=cursor)
+        if not self._enabled:
+            self._hover = False
+            self._pressed = False
+            try:
+                if self.focus_get() is self:
+                    self.master.focus_set()
+            except Exception:
+                pass
+        self._paint()
+
+    def set_muted(self, muted: bool) -> None:
+        self.set_enabled(not muted)
+
+    def _inside(self) -> bool:
+        x, y = self.winfo_pointerxy()
+        return (
+            self.winfo_rootx() <= x < self.winfo_rootx() + self.winfo_width()
+            and self.winfo_rooty() <= y < self.winfo_rooty() + self.winfo_height()
+        )
+
+    def _colors(self) -> tuple[str, str]:
+        if not self._enabled:
+            bg = theme.SELECT if self._accent else (self._base_bg if self._ghost else theme.SURFACE)
+            return bg, theme.FAINT
+        if self._accent:
+            if self._pressed:
+                return theme.INK, theme.ON_ACCENT
+            return (theme.ACCENT_HOVER if self._hover else theme.ACCENT), theme.ON_ACCENT
+        if self._ghost:
+            if self._pressed:
+                return theme.SELECT, (self._hover_fg or theme.ACCENT)
+            if self._hover:
+                return theme.ACCENT_SOFT, (self._hover_fg or theme.ACCENT)
+            return self._base_bg, (theme.ACCENT if self._active else theme.INK)
+        if self._pressed:
+            return theme.ACCENT_SOFT, theme.INK
+        return (theme.SELECT if self._hover else theme.SURFACE), theme.INK
+
+    def _paint(self) -> None:
+        bg, fg = self._colors()
+        border = theme.LINE if (not self._accent and not self._ghost) else bg
+        super().configure(bg=bg, highlightbackground=border)
+        self._label.configure(bg=bg, fg=fg)
+
+    def _in(self, _event=None) -> None:
+        if self._enabled:
+            self._hover = True
+            self._paint()
+
+    def _out(self, _event=None) -> None:
+        if self._inside():
+            return
+        self._hover = False
+        self._pressed = False
+        self._paint()
+
+    def _press(self, _event=None) -> str:
+        if not self._enabled:
+            return "break"
+        self.focus_set()
+        self._pressed = True
+        self._paint()
+        return "break"
+
+    def _release(self, _event=None) -> str:
+        was = self._pressed
+        self._pressed = False
+        self._paint()
+        if not self._enabled or not was or not self._inside():
+            return "break"
+        if self._cmd:
+            self._cmd()
+        return "break"
+
+    def _key_activate(self, _event=None) -> str:
+        if not self._enabled:
+            return "break"
+        self._pressed = True
+        self._paint()
+        self.after(_PRESS_MS, self._key_release)
+        if self._cmd:
+            self._cmd()
+        return "break"
+
+    def _key_release(self) -> None:
+        self._pressed = False
+        if self.winfo_exists():
+            self._paint()
+
+
+class Chip(tk.Frame):
+    """过滤芯片。文案由派生计数写入，开关不改变描边厚度。"""
+
+    def __init__(
+        self,
+        master,
+        text: str,
+        variable: tk.BooleanVar,
+        command=None,
+        *,
+        prefix: str = "已消失",
+        fixed_h: Optional[int] = None,
+    ) -> None:
+        self._var = variable
+        self._cmd = command
+        self._prefix = prefix
+        self._text = text
+        self._dim = False
+        self._font = theme.font_cjk(theme.TYPE_CAPTION)
+        super().__init__(
+            master,
+            cursor="hand2",
+            takefocus=True,
+            highlightthickness=theme.HAIRLINE,
+            highlightbackground=theme.LINE,
+            highlightcolor=theme.ACCENT,
+        )
+        self._label = tk.Label(
+            self,
+            text=text,
+            font=self._font,
+            padx=theme.CHIP_X,
+            takefocus=False,
+        )
+        self._label.pack(fill="both", expand=True)
+        if fixed_h is not None:
+            self.pack_propagate(False)
+            self.grid_propagate(False)
+            self.configure(height=fixed_h, width=self._want_width())
+        for widget in (self, self._label):
+            widget.bind("<Button-1>", self._toggle)
+        self.bind("<Return>", self._toggle)
+        self.bind("<space>", self._toggle)
+        variable.trace_add("write", lambda *_args: self._paint())
+        self._paint()
+
+    def _want_width(self) -> int:
+        return _text_width(self._text, self._font, self) + theme.CHIP_X * 2 + 2
+
+    def cget(self, key):  # type: ignore[override]
+        if key == "text":
+            return self._text
+        if key in ("fg", "foreground"):
+            return self._label.cget("fg")
+        return super().cget(key)
+
+    def set_count(self, count: int) -> None:
+        self._text = f"{self._prefix} · {count}"
+        self._dim = count == 0
+        self._label.configure(text=self._text)
+        if not self.pack_propagate():
+            self.configure(width=self._want_width())
+        self._paint()
+
+    def _toggle(self, _event=None) -> str:
+        self.focus_set()
         self._var.set(not self._var.get())
         if self._cmd:
             self._cmd()
+        return "break"
 
     def _paint(self) -> None:
         on = bool(self._var.get())
-        self.configure(highlightthickness=1, highlightbackground=theme.LINE, highlightcolor=theme.LINE)
         if on:
-            self.configure(bg=theme.ACCENT, fg="#F4F1EA")
+            bg, fg = theme.ACCENT, theme.ON_ACCENT
+        elif self._dim:
+            bg, fg = theme.SURFACE, theme.FAINT
         else:
-            self.configure(bg=theme.SURFACE, fg=theme.MUTED)
+            bg, fg = theme.SURFACE, theme.MUTED
+        super().configure(bg=bg)
+        self._label.configure(bg=bg, fg=fg)
 
 
 class Hairline(tk.Frame):
     def __init__(self, master, **kw) -> None:
-        super().__init__(master, bg=theme.LINE, height=1, highlightthickness=0, **kw)
+        super().__init__(master, bg=theme.LINE, height=theme.HAIRLINE, highlightthickness=0, **kw)
         self.pack_propagate(False)
         self.grid_propagate(False)
 
 
 class SearchField(tk.Frame):
-    def __init__(self, master, textvariable: tk.StringVar, on_change=None) -> None:
-        super().__init__(master, bg=theme.SURFACE, highlightthickness=1, highlightbackground=theme.LINE)
-        self._on = on_change
-        tk.Label(self, text="搜", bg=theme.SURFACE, fg=theme.FAINT, font=theme.font_cjk(9), padx=10).pack(
-            side="left", pady=6
+    """等高搜索框。清空位常驻，显隐不改变框宽。"""
+
+    def __init__(
+        self,
+        master,
+        textvariable: tk.StringVar,
+        on_change=None,
+        on_escape=None,
+        *,
+        fixed_h: Optional[int] = None,
+    ) -> None:
+        super().__init__(
+            master,
+            bg=theme.SURFACE,
+            highlightthickness=theme.HAIRLINE,
+            highlightbackground=theme.LINE,
         )
-        ent = tk.Entry(
+        self._var = textvariable
+        self._on = on_change
+        self._on_escape = on_escape
+        self._debounce = None
+        tk.Label(
+            self,
+            text="搜",
+            bg=theme.SURFACE,
+            fg=theme.FAINT,
+            font=theme.font_cjk(theme.TYPE_CAPTION),
+            padx=theme.CHIP_GAP,
+        ).pack(side="left")
+        self.entry = tk.Entry(
             self,
             textvariable=textvariable,
             bg=theme.SURFACE,
             fg=theme.INK,
             insertbackground=theme.INK,
             relief="flat",
-            font=theme.font_cjk(10),
+            font=theme.font_cjk(theme.TYPE_BODY),
             bd=0,
-            width=22,
+            width=theme.SEARCH_W,
+            highlightthickness=0,
         )
-        ent.pack(side="left", fill="x", expand=True, padx=(0, 12), pady=8)
-        ent.bind("<KeyRelease>", lambda e: on_change() if on_change else None)
+        self.entry.pack(side="left", fill="both", expand=True)
+        self._clear = tk.Label(
+            self,
+            text="",
+            bg=theme.SURFACE,
+            fg=theme.FAINT,
+            font=theme.font_cjk(theme.TYPE_BODY),
+            width=2,
+            anchor="center",
+        )
+        self._clear.pack(side="right", fill="y")
+        self._clear.bind("<Button-1>", lambda _event: self.clear())
+        self._clear.bind("<Enter>", lambda _event: self._clear_hover(True))
+        self._clear.bind("<Leave>", lambda _event: self._clear_hover(False))
+        self.entry.bind("<Escape>", self._escape)
+        self.entry.bind("<FocusIn>", lambda _event: self.configure(highlightbackground=theme.ACCENT))
+        self.entry.bind("<FocusOut>", lambda _event: self.configure(highlightbackground=theme.LINE))
+        textvariable.trace_add("write", self._on_write)
+        self._sync_clear()
+        if fixed_h is not None:
+            self.update_idletasks()
+            width = max(self.winfo_reqwidth(), 1)
+            self.pack_propagate(False)
+            self.grid_propagate(False)
+            self.configure(height=fixed_h, width=width)
+
+    def _on_write(self, *_args) -> None:
+        try:
+            alive = bool(self.winfo_exists())
+        except tk.TclError:
+            return
+        if not alive:
+            return
+        self._sync_clear()
+        self._schedule()
+
+    def _schedule(self) -> None:
+        if self._debounce is not None:
+            try:
+                self.after_cancel(self._debounce)
+            except tk.TclError:
+                pass
+            self._debounce = None
+        try:
+            self._debounce = self.after(_SEARCH_DEBOUNCE_MS, self._fire)
+        except tk.TclError:
+            self._debounce = None
+
+    def _fire(self) -> None:
+        self._debounce = None
+        try:
+            alive = bool(self.winfo_exists())
+        except tk.TclError:
+            return
+        if not alive:
+            return
+        if self._on:
+            self._on()
+
+    def _sync_clear(self) -> None:
+        active = bool(self._var.get())
+        self._clear.configure(text="×" if active else "", cursor="hand2" if active else "")
+
+    def _clear_hover(self, inside: bool) -> None:
+        if self._var.get():
+            self._clear.configure(fg=theme.INK if inside else theme.FAINT)
+
+    def clear(self) -> str:
+        if self._var.get():
+            self._var.set("")
+        self._clear.configure(fg=theme.FAINT)
+        self.entry.focus_set()
+        return "break"
+
+    def destroy(self) -> None:
+        if self._debounce is not None:
+            try:
+                self.after_cancel(self._debounce)
+            except tk.TclError:
+                pass
+            self._debounce = None
+        super().destroy()
+
+    def _escape(self, _event=None) -> str:
+        if self._on_escape:
+            self._on_escape()
+            return "break"
+        return self.clear()
+
+    def focus(self) -> None:
+        self.entry.focus_set()
+        self.entry.icursor("end")
 
 
 class TrayList(tk.Canvas):
-    """目录行：名称 + 文件名 + 状态。"""
+    """目录行。超过 WINDOW 条时只画当前这一屏。"""
 
-    ROW = 56
+    ROW = theme.ROW_H
     WINDOW = 240
 
-    def __init__(self, master, on_select=None) -> None:
-        super().__init__(master, bg=theme.SURFACE, highlightthickness=0, bd=0)
+    def __init__(self, master, on_select=None, on_activate=None) -> None:
+        super().__init__(
+            master,
+            bg=theme.SURFACE,
+            bd=0,
+            highlightthickness=theme.HAIRLINE,
+            highlightbackground=theme.SURFACE,
+            highlightcolor=theme.ACCENT,
+        )
         self.items: list = []
         self.selected = -1
+        self._hover_row = -1
+        self.empty_text = "尚未读取，点击「刷新」"
         self._on_select = on_select
+        self._on_activate = on_activate
         self._yscroll = None
         self._last_size = (0, 0)
         self._font_cache: dict = {}
@@ -166,8 +471,12 @@ class TrayList(tk.Canvas):
         self.configure(yscrollincrement=self.ROW, takefocus=True)
         self.bind("<Configure>", self._on_configure)
         self.bind("<Button-1>", self._click)
+        self.bind("<Double-Button-1>", self._activate)
         self.bind("<Up>", self._up)
         self.bind("<Down>", self._down)
+        self.bind("<Return>", self._activate)
+        self.bind("<Motion>", self._motion)
+        self.bind("<Leave>", self._leave)
         self.bind("<MouseWheel>", self._wheel)
         self._wheel_bind = self.winfo_toplevel().bind("<MouseWheel>", self._on_global_wheel, add="+")
 
@@ -186,8 +495,11 @@ class TrayList(tk.Canvas):
             return self.items[self.selected]
         return None
 
-    def set_items(self, items: list, keep_key: str = "") -> None:
+    def set_items(self, items: list, keep_key: str = "", empty_text: str = "") -> None:
+        if empty_text:
+            self.empty_text = empty_text
         self.items = list(items)
+        self._hover_row = -1
         self.selected = records.selection_index([item.key for item in self.items], keep_key)
         self._draw()
         top = float(self.canvasy(0)) if len(self.items) > self.WINDOW else None
@@ -200,15 +512,55 @@ class TrayList(tk.Canvas):
         if self._on_select:
             self._on_select(self.current())
 
-    def _click(self, event) -> None:
-        self.focus_set()
-        y = self.canvasy(event.y)
+    def _row_at(self, y: float) -> int:
         index = int(y // self.ROW)
         if 0 <= index < len(self.items):
-            self.selected = index
+            return index
+        return -1
+
+    def _move_selection(self, index: int) -> None:
+        old = self.selected
+        if old == index:
+            return
+        self.selected = index
+        moved = self._reveal()
+        virtual = len(self.items) > self.WINDOW
+        if virtual and (moved or not self.find_withtag(f"rowbg{index}")):
             self._draw()
-            if self._on_select:
-                self._on_select(self.items[index])
+        else:
+            self._paint_row(old)
+            self._paint_row(index)
+            if not self.find_withtag(f"rowbg{index}"):
+                self._draw()
+        if self._on_select:
+            self._on_select(self.current())
+
+    def _click(self, event) -> str:
+        self.focus_set()
+        index = self._row_at(self.canvasy(event.y))
+        if index >= 0:
+            self._move_selection(index)
+        return "break"
+
+    def _motion(self, event) -> None:
+        index = self._row_at(self.canvasy(event.y))
+        if index == self._hover_row:
+            return
+        old = self._hover_row
+        self._hover_row = index
+        self._paint_row(old)
+        self._paint_row(index)
+
+    def _leave(self, _event=None) -> None:
+        old = self._hover_row
+        self._hover_row = -1
+        self._paint_row(old)
+
+    def _activate(self, _event=None) -> str:
+        item = self.current()
+        if item is not None and self._on_activate:
+            self._on_activate(item)
+        return "break"
 
     def _on_configure(self, event) -> None:
         size = (int(event.width), int(event.height))
@@ -217,19 +569,20 @@ class TrayList(tk.Canvas):
         self._last_size = size
         self._draw()
 
-    def _on_global_wheel(self, event) -> None:
+    def _on_global_wheel(self, event) -> str | None:
         try:
             widget = self.winfo_containing(event.x_root, event.y_root)
         except Exception:
-            return
+            return None
         current = widget
         while current is not None:
             if current is self:
                 self._wheel(event)
                 return "break"
             current = getattr(current, "master", None)
+        return None
 
-    def _wheel(self, event) -> None:
+    def _wheel(self, event) -> str:
         steps = int(-getattr(event, "delta", 0) / 120)
         if steps == 0:
             steps = -1 if getattr(event, "delta", 0) > 0 else 1
@@ -246,28 +599,23 @@ class TrayList(tk.Canvas):
             pass
         super().destroy()
 
-    def _up(self, _event=None) -> None:
+    def _up(self, _event=None) -> str:
         if self.selected > 0:
-            self.selected -= 1
-            self._reveal()
-            self._draw()
-            if self._on_select:
-                self._on_select(self.items[self.selected])
+            self._move_selection(self.selected - 1)
+        return "break"
 
-    def _down(self, _event=None) -> None:
+    def _down(self, _event=None) -> str:
         if self.selected + 1 < len(self.items):
-            self.selected += 1
-            self._reveal()
-            self._draw()
-            if self._on_select:
-                self._on_select(self.items[self.selected])
+            self._move_selection(self.selected + 1)
+        return "break"
 
-    def _reveal(self) -> None:
+    def _reveal(self) -> bool:
         if self.selected < 0:
-            return
+            return False
+        before = float(self.canvasy(0))
         y0 = self.selected * self.ROW
         y1 = y0 + self.ROW
-        top = self.canvasy(0)
+        top = before
         bot = top + max(self.winfo_height(), 1)
         if len(self.items) > self.WINDOW:
             total = float(max(len(self.items) * self.ROW, int(self.winfo_height()) or 1))
@@ -275,11 +623,12 @@ class TrayList(tk.Canvas):
             box = self.bbox("all")
             total = float(box[3]) if box else float(y1)
         if total <= 0:
-            return
+            return False
         if y0 < top:
             self.yview_moveto(y0 / total)
         elif y1 > bot:
             self.yview_moveto(max((y1 - (bot - top)) / total, 0))
+        return abs(float(self.canvasy(0)) - before) > 0.5
 
     def _font(self, spec) -> tkfont.Font:
         key = tuple(spec) if not isinstance(spec, str) else spec
@@ -319,12 +668,51 @@ class TrayList(tk.Canvas):
 
     def _scrollregion_tuple(self) -> tuple[int, int, int, int] | None:
         try:
-            parts = [int(float(x)) for x in str(self.cget("scrollregion")).replace(",", " ").split() if x]
+            parts = [int(float(part)) for part in str(self.cget("scrollregion")).replace(",", " ").split() if part]
             if len(parts) == 4:
                 return tuple(parts)  # type: ignore[return-value]
         except Exception:
             pass
         return None
+
+    def _pair_fit(self, item, width: int, state: str) -> tuple[str, tuple]:
+        state_w = self._font(theme.font_cjk(theme.TYPE_CAPTION)).measure(state) + theme.CHIP_X if state else 0
+        pair_max = max(width - theme.ROW_PAD_L - theme.ROW_PAD_R - state_w, theme.VERSION_LABEL_W)
+        text = item.list_pair() or "—"
+        font = theme.font_mono(theme.TYPE_MONO)
+        for size in (theme.TYPE_MONO, theme.TYPE_MONO - 1, theme.TYPE_MONO - 2):
+            font = theme.font_mono(size)
+            if self._font(font).measure(text) <= pair_max:
+                return text, font
+        return self._ellipsize(text, font, pair_max), font
+
+    def _paint_row(self, index: int) -> None:
+        if not (0 <= index < len(self.items)):
+            return
+        if not self.find_withtag(f"rowbg{index}"):
+            return
+        item = self.items[index]
+        width = max(int(self.winfo_width()), 1)
+        y = index * self.ROW
+        selected = index == self.selected
+        hover = index == self._hover_row
+        self.itemconfig(f"rowbg{index}", fill=theme.SELECT if selected else theme.SURFACE)
+        if selected:
+            self.coords(f"rowbar{index}", 0, y, theme.SELECT_BAR_W, y + self.ROW)
+            self.itemconfig(f"rowbar{index}", fill=theme.ACCENT, state="normal")
+        elif hover:
+            self.coords(f"rowbar{index}", 0, y, theme.HOVER_BAR_W, y + self.ROW)
+            self.itemconfig(f"rowbar{index}", fill=theme.HAIR, state="normal")
+        else:
+            self.itemconfig(f"rowbar{index}", state="hidden")
+        self.itemconfig(f"rowsep{index}", state="hidden" if selected else "normal")
+        name_font = theme.font_cjk(theme.TYPE_ROW_NAME, "bold" if selected else "normal")
+        text_max = max(width - theme.ROW_PAD_L - theme.STATE_COL_W - theme.ROW_PAD_R, theme.VERSION_LABEL_W)
+        self.itemconfig(
+            f"rowname{index}",
+            font=name_font,
+            text=self._ellipsize(item.name or "—", name_font, text_max),
+        )
 
     def _draw(self) -> None:
         self.delete("all")
@@ -340,32 +728,66 @@ class TrayList(tk.Canvas):
             first, last = records.visible_row_range(top, view_h, self.ROW, count)
         else:
             first, last = 0, count
-
-        status_w = 96
-        left_pad = 20
-        right_pad = 16
-        text_max = max(width - left_pad - status_w - right_pad, 40)
-        name_font = theme.font_cjk(11)
-        pair_font = theme.font_mono(9)
-        st_font = theme.font_cjk(9)
-
+        name_limit = max(width - theme.ROW_PAD_L - theme.STATE_COL_W - theme.ROW_PAD_R, theme.VERSION_LABEL_W)
+        state_font = theme.font_cjk(theme.TYPE_CAPTION)
+        if count == 0:
+            self.create_text(
+                width / 2,
+                view_h / 2,
+                text=self.empty_text,
+                anchor="center",
+                fill=theme.FAINT,
+                font=theme.font_cjk(theme.TYPE_BODY),
+            )
         for index in range(first, last):
             item = self.items[index]
             y = index * self.ROW
             selected = index == self.selected
-            bg = theme.SELECT if selected else theme.SURFACE
-            self.create_rectangle(0, y, width, y + self.ROW, fill=bg, outline="")
+            hover = index == self._hover_row
+            self.create_rectangle(0, y, width, y + self.ROW, fill=theme.SELECT if selected else theme.SURFACE, outline="", tags=(f"rowbg{index}",))
             if selected:
-                self.create_rectangle(0, y, 3, y + self.ROW, fill=theme.ACCENT, outline="")
-            self.create_line(left_pad, y + self.ROW - 1, width - right_pad, y + self.ROW - 1, fill=theme.LINE)
-            name = self._ellipsize(item.name or "—", name_font, text_max)
-            pair = self._ellipsize(item.list_pair(), pair_font, text_max)
+                bar_w, bar_fill, bar_state = theme.SELECT_BAR_W, theme.ACCENT, "normal"
+            elif hover:
+                bar_w, bar_fill, bar_state = theme.HOVER_BAR_W, theme.HAIR, "normal"
+            else:
+                bar_w, bar_fill, bar_state = theme.HOVER_BAR_W, theme.HAIR, "hidden"
+            self.create_rectangle(0, y, bar_w, y + self.ROW, fill=bar_fill, outline="", state=bar_state, tags=(f"rowbar{index}",))
+            self.create_line(
+                theme.ROW_PAD_L,
+                y + self.ROW - theme.HAIRLINE,
+                width - theme.ROW_PAD_R,
+                y + self.ROW - theme.HAIRLINE,
+                fill=theme.LINE,
+                state="hidden" if selected else "normal",
+                tags=(f"rowsep{index}",),
+            )
             state = item.state or ""
-            color = theme.MUTED
-            if state == "已消失":
-                color = theme.UPDATE
-            elif state == "还在":
-                color = theme.OK
-            self.create_text(left_pad, y + 18, text=name, anchor="w", fill=theme.INK, font=name_font)
-            self.create_text(left_pad, y + 40, text=pair, anchor="w", fill=theme.MUTED, font=pair_font)
-            self.create_text(width - right_pad, y + self.ROW / 2, text=state, anchor="e", fill=color, font=st_font)
+            name_font = theme.font_cjk(theme.TYPE_ROW_NAME, "bold" if selected else "normal")
+            pair, pair_font = self._pair_fit(item, width, state)
+            self.create_text(
+                theme.ROW_PAD_L,
+                y + theme.ROW_NAME_Y,
+                text=self._ellipsize(item.name or "—", name_font, name_limit),
+                anchor="w",
+                fill=theme.INK,
+                font=name_font,
+                tags=(f"rowname{index}",),
+            )
+            self.create_text(
+                theme.ROW_PAD_L,
+                y + theme.ROW_PAIR_Y,
+                text=pair,
+                anchor="w",
+                fill=theme.MUTED,
+                font=pair_font,
+                tags=(f"rowpair{index}",),
+            )
+            self.create_text(
+                width - theme.ROW_PAD_R,
+                y + self.ROW / 2,
+                text=state,
+                anchor="e",
+                fill=state_color(state),
+                font=state_font,
+                tags=(f"rowst{index}",),
+            )
