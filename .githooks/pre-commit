@@ -1,0 +1,30 @@
+#!/bin/sh
+# Pre-commit privacy gate: block secrets / real emails / sensitive files.
+# Enable once per clone: git config core.hooksPath .githooks
+set -u
+fail=0
+email=$(git config user.email || true)
+case "$email" in
+  *@users.noreply.github.com|"") ;;
+  *) echo "pre-commit: git user.email is not a GitHub noreply address; set it before committing." >&2; fail=1 ;;
+esac
+git diff --cached --name-only --diff-filter=ACM | while IFS= read -r f; do
+  case "$f" in
+    .env.example) ;;
+    .env|.env.*|*.pem|*.key|*id_rsa*|*id_ed25519*)
+      echo "pre-commit: sensitive file staged: $f" >&2; exit 1 ;;
+  esac
+done || fail=1
+added=$(git diff --cached -U0 --diff-filter=ACM -- . ':(exclude).githooks/pre-commit' | grep '^+' | grep -v '^+++' || true)
+secret_pat='-----BEGIN [A-Z ]*PRIVATE KEY-----|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{20,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[A-Za-z0-9_-]{30,}|[0-9]{8,10}:AA[A-Za-z0-9_-]{30,}|Bearer [A-Za-z0-9._-]{24,}'
+if printf '%s' "$added" | grep -qE -e "$secret_pat"; then
+  echo "pre-commit: possible secret in staged changes (value not printed)." >&2; fail=1
+fi
+emails=$(printf '%s' "$added" | grep -Eoi -e '[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}' | grep -viE '@(users\.noreply\.github\.com|noreply\.github\.com|github\.com|example\.(com|org|net)|localhost)$|\.(invalid|test|local)$' || true)
+if [ -n "$emails" ]; then
+  echo "pre-commit: possible real email in staged changes; use an example/noreply placeholder." >&2; fail=1
+fi
+if [ -f secret_scan.py ]; then
+  python3 secret_scan.py --staged || fail=1
+fi
+exit $fail

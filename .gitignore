@@ -20,3 +20,6 @@ dist/
 .env
 .env.*
 preview-*.png
+
+# Secrets / local environment
+!.env.example

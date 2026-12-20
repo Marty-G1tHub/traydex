@@ -913,7 +913,7 @@ class VolumeTests(unittest.TestCase):
             st_file_attributes = stat.FILE_ATTRIBUTE_REPARSE_POINT
             st_reparse_tag = 0x8000001B
 
-        view = records.PathView(r"C:\Users\x\AppData\Local\Microsoft\WindowsApps\python.exe", True)
+        view = records.PathView(r"C:\Users\example\AppData\Local\Microsoft\WindowsApps\python.exe", True)
         state = records.presence(
             view,
             stat_fn=missing,
