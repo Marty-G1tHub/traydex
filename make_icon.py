@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Traydex 程序图标：托盘上的一枚方块。
+"""Traydex 程序图标：托盘上的一枚方块，实心剪影（paper-ink-ui 图标质感规范）。
 
-Five-layer tokens (2026-12-24): surface fill, ink single-weight line,
-one accent element, rounded hexagon. Pure standard library.
+Texture spec (2026-12-24, from the reference icon): matte flat stamp.
+Flat-top rounded hexagon, surface fill, hairline line border, one giant
+solid accent silhouette with surface negative space. No ink, no gradient,
+no shadow, no gloss, no bevel. Pure standard library.
 """
 import math
 import struct
@@ -11,11 +13,10 @@ import sys
 from pathlib import Path
 
 SURFACE = (0xF6, 0xF4, 0xEE)
-INK = (0x16, 0x15, 0x13)
+LINE = (0xD4, 0xCF, 0xC5)
 ACCENT = (0x24, 0x3F, 0x38)
 SIZES = [256, 128, 64, 60, 48, 40, 36, 32, 30, 24, 20, 16]
 MARK = "tray"
-COS30 = math.cos(math.radians(30))
 
 
 def _seg(u, v, x1, y1, x2, y2):
@@ -31,64 +32,50 @@ def _rrect(u, v, cx, cy, hw, hh, r):
     return math.hypot(max(qx, 0.0), max(qy, 0.0)) + min(max(qx, qy), 0.0) - r
 
 
-def _mark(u, v, size, w):
-    """Return 1 for ink, 2 for accent, 0 for none. Unit coords, center 0,0.
-
-    标记：圆角方块描边（通知区图标）加深绿圆点，下方一道托盘基线。
-    深绿只用在圆点一处。24 档以下方块转实心，圆点保留，基线保留。
-    """
-    hw = w / 2
+def _mark(u, v, size):
+    """True where the solid accent silhouette sits. Unit coords, center 0,0."""
     small = size <= 24
-    tile = _rrect(u, v, 0, -0.070, 0.115, 0.115, 0.035)
-    if math.hypot(u, v + 0.070) <= 0.045:
-        return 2
-    if small:
-        if tile <= 0:
-            return 1
-    elif abs(tile) <= hw:
-        return 1
-    if _seg(u, v, -0.225, 0.165, 0.225, 0.165) <= hw:
-        return 1
-    return 0
+    if MARK == "tray":
+        if math.hypot(u, v + 0.060) <= 0.070:
+            return False  # surface negative-space dot
+        if _rrect(u, v, 0, -0.060, 0.200, 0.200, 0.060) <= 0:
+            return True
+        return _rrect(u, v, 0, 0.245, 0.300, 0.045, 0.030) <= 0
+    return False
 
 
 def render(size):
     ss = 6 if size <= 32 else 4 if size <= 64 else 3 if size <= 128 else 2
-    w = max(1.5 / size, 0.034)       # single line weight, floor for small sizes
-    margin = 0.088                   # about 24px at 256, spacing step
-    corner = 0.060                   # about 12px at 256, card radius
-    apothem = (0.5 - margin) * COS30 - corner
+    apothem = 0.409          # flat-top hexagon: width 0.944, height 0.818
+    corner = 0.055           # rounded vertices, about 14px at 256
+    border = max(1.0 / size, 0.008)   # hairline, 2px at 256, 1px floor
     rows = []
     for y in range(size):
         row = []
         for x in range(size):
-            ink = acc = surf = 0
+            acc = surf = line = 0
             for sy in range(ss):
                 v = (y + (sy + 0.5) / ss) / size - 0.5
                 for sx in range(ss):
                     u = (x + (sx + 0.5) / ss) / size - 0.5
-                    d = max(abs(u), abs(0.5 * u + 0.8660254 * v),
-                            abs(-0.5 * u + 0.8660254 * v)) - apothem - corner
-                    if d > 0:
+                    d = max(abs(v), abs(0.8660254 * u + 0.5 * v),
+                            abs(-0.8660254 * u + 0.5 * v)) - (apothem - corner)
+                    if d > corner:
                         continue
-                    if d >= -w:
-                        ink += 1
-                        continue
-                    m = _mark(u, v, size, w)
-                    if m == 1:
-                        ink += 1
-                    elif m == 2:
+                    if d > corner - border:
+                        line += 1
+                    elif _mark(u, v, size):
                         acc += 1
                     else:
                         surf += 1
-            total = ink + acc + surf
+            total = acc + surf + line
             if total == 0:
                 row.append((0, 0, 0, 0))
             else:
                 row.append((
-                    round((INK[0] * ink + ACCENT[0] * acc + SURFACE[0] * surf) / total),
-                    round((INK[1] * ink + ACCENT[1] * acc + SURFACE[1] * surf) / total),
-                    round((INK[2] * ink + ACCENT[2] * acc + SURFACE[2] * surf) / total),
+                    round((ACCENT[0] * acc + SURFACE[0] * surf + LINE[0] * line) / total),
+                    round((ACCENT[1] * acc + SURFACE[1] * surf + LINE[1] * line) / total),
+                    round((ACCENT[2] * acc + SURFACE[2] * surf + LINE[2] * line) / total),
                     round(255 * total / (ss * ss)),
                 ))
         rows.append(row)
