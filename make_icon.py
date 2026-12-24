@@ -77,8 +77,21 @@ def render(kind):
     img.paste(Image.new('RGBA',(S,S),LINE+(255,)),(0,0),border)
     img.putalpha(hm)
     return img.resize((256,256),Image.LANCZOS)
+
+def _largest_first(path):
+    import struct
+    d=pathlib.Path(path).read_bytes(); n=struct.unpack('<H',d[4:6])[0]; entries=[]
+    for i in range(n):
+        e=d[6+i*16:6+(i+1)*16]; size,off=struct.unpack('<II',e[8:16])
+        entries.append((e[0] or 256,e,d[off:off+size]))
+    entries.sort(key=lambda x:-x[0])
+    out=bytearray(struct.pack('<HHH',0,1,n)); body=bytearray(); offset=6+16*n
+    for _,e,data in entries:
+        out+=e[:8]+struct.pack('<II',len(data),offset); body+=data; offset+=len(data)
+    pathlib.Path(path).write_bytes(bytes(out)+bytes(body))
+
 if __name__=="__main__":
     import sys,pathlib
     out=pathlib.Path(sys.argv[1]) if len(sys.argv)>1 else pathlib.Path(__file__).with_name("tray.ico")
     sizes=[256,128,64,60,48,40,36,32,30,24,20,16]
-    im=render("tray"); im.save(out,sizes=[(s,s) for s in sizes]); print(f"written {out}")
+    im=render("tray"); im.save(out,sizes=[(s,s) for s in sizes]); _largest_first(out); print(f"written {out}")
