@@ -1,4 +1,9 @@
-"""纸、墨、留白。色值只出现在这里，界面只引用令牌名。"""
+"""纸、墨、留白。色值只出现在这里，界面只引用令牌名。
+
+2026-12-24 五层令牌定版：14 色不变；间距落九阶；按钮与输入圆角 6、
+卡片圆角 12、1px 墨线无阴影；控件触控高不低于 44；字重只用 400/600
+（Tk 无 500 档，bold 即 600 一档）。
+"""
 from __future__ import annotations
 
 from tkinter import ttk
@@ -19,8 +24,14 @@ UPDATE = "#8C4620"
 OK = "#3A5A47"
 SELECT = "#E4E7E1"
 
-# 尺寸令牌，与纸墨技能权威令牌表同值。
-CONTROL_H = 34
+# 间距九阶。所有间距令牌只取阶梯值。
+SPACE_SCALE = (4, 8, 12, 16, 24, 32, 48, 64, 96)
+
+# 尺寸令牌。控件等高取触控下限，按钮、芯片、搜索框同高。
+CONTROL_H = 44
+TOUCH_MIN = 44
+RADIUS_CONTROL = 6
+RADIUS_CARD = 12
 WINDOW_W = 1220
 WINDOW_H = 760
 WINDOW_MIN_W = 980
@@ -43,22 +54,22 @@ ERROR_MAX = 90
 
 # 间距令牌。
 PAGE_PAD = 32
-HEAD_TOP = 22
+HEAD_TOP = 24
 HEAD_BOTTOM = 12
 TOOL_TOP = 12
 TOOL_BOTTOM = 12
-BUSY_GAP = 10
+BUSY_GAP = 12
 FOOT_TOP = 4
 FOOT_BOTTOM = 16
-LAYER_GAP = 10
+LAYER_GAP = 12
 SECONDARY_GAP = 16
-ROW_PAD_L = 20
+ROW_PAD_L = 24
 ROW_PAD_R = 16
 BTN_X = 16
-GHOST_X = 10
+GHOST_X = 12
 CHIP_X = 12
 TOOL_GAP = 8
-CHIP_GAP = 10
+CHIP_GAP = 12
 
 # 字号令牌。
 TYPE_DISPLAY = 26
@@ -102,7 +113,7 @@ def font_cjk(size: int, weight: str = "normal") -> tuple:
 
 
 def font_display(size: int) -> tuple:
-    return (_pick("Segoe UI Light", "Segoe UI", "Microsoft YaHei UI"), size)
+    return (_pick("Segoe UI", "Microsoft YaHei UI", "TkDefaultFont"), size)
 
 
 def font_mono(size: int, weight: str = "normal") -> tuple:

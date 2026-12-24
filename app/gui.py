@@ -8,7 +8,15 @@ from tkinter import BooleanVar, StringVar, messagebox, ttk
 
 from . import records, theme
 from .identity import APP_NAME, APP_NAME_ZH, APP_TAGLINE, APP_TITLE, VERSION
-from .widgets import Chip, FlatButton, Hairline, SearchField, TrayList, state_color
+from .widgets import (
+    Chip,
+    FlatButton,
+    Hairline,
+    SearchField,
+    TrayList,
+    apply_card_corners,
+    state_color,
+)
 
 _POLL_MS = 30
 
@@ -116,6 +124,9 @@ class App(tk.Tk):
         right = tk.Frame(book, bg=theme.SURFACE)
         right.grid(row=0, column=2, sticky="nsew", padx=theme.DETAIL_PAD, pady=theme.DETAIL_PAD)
         self._build_page(right)
+        apply_card_corners(
+            book, outside=theme.BG, line=theme.LINE, radius=theme.RADIUS_CARD
+        )
 
         self.rule = tk.Frame(self, bg=theme.LINE, height=theme.HAIRLINE)
         self.rule.grid(row=4, column=0, sticky="ew", padx=pad, pady=(theme.BUSY_GAP, 0))
@@ -141,6 +152,7 @@ class App(tk.Tk):
             base_bg=theme.SURFACE,
             text_padx=0,
             anchor="w",
+            fixed_h=theme.TOUCH_MIN,
             **kw,
         )
 

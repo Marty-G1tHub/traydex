@@ -1,6 +1,7 @@
-"""自绘控件。颜色只引用 theme 令牌。"""
+"""自绘控件。颜色只引用 theme 令牌；按钮、芯片、搜索框圆角 6，触控高不低于 44。"""
 from __future__ import annotations
 
+import math
 import tkinter as tk
 import tkinter.font as tkfont
 from typing import Callable, Optional
@@ -27,6 +28,69 @@ def _text_width(text: str, font_spec, widget) -> int:
     return font.measure(text)
 
 
+def _parent_bg(master, fallback: str) -> str:
+    try:
+        return str(master.cget("bg"))
+    except Exception:
+        return fallback
+
+
+def _rounded_rect(canvas, x1, y1, x2, y2, radius, *, fill, outline, width=1, tags=()):
+    """圆角矩形。Tk 无抗锯齿，逐点连弧；描边恒 1px，无阴影。"""
+    r = max(0.0, min(float(radius), (x2 - x1) / 2, (y2 - y1) / 2))
+    points = []
+    corners = (
+        (x2 - r, y1 + r, -90),
+        (x2 - r, y2 - r, 0),
+        (x1 + r, y2 - r, 90),
+        (x1 + r, y1 + r, 180),
+    )
+    for cx, cy, start in corners:
+        for step in range(7):
+            angle = math.radians(start + step * 15)
+            points.extend((cx + r * math.cos(angle), cy + r * math.sin(angle)))
+    return canvas.create_polygon(
+        points, fill=fill, outline=outline, width=width, tags=tags
+    )
+
+
+def apply_card_corners(card, *, outside: str, line: str, radius: int) -> None:
+    """给方形书页容器盖四角：角外填窗口底色，弧线 1px 墨线，卡片圆角。"""
+    r = radius
+    for relx, rely, anchor, start in (
+        (0, 0, "nw", 90),
+        (1, 0, "ne", 0),
+        (1, 1, "se", 270),
+        (0, 1, "sw", 180),
+    ):
+        corner = tk.Canvas(
+            card, width=r, height=r, bg=outside, bd=0, highlightthickness=0,
+            takefocus=False,
+        )
+        # 弧外区域：整角填底色，再用容器面色圆扇盖回弧内，只留弧外底色。
+        corner.create_oval(
+            (0 if relx == 0 else -r),
+            (0 if rely == 0 else -r),
+            (2 * r if relx == 0 else r),
+            (2 * r if rely == 0 else r),
+            fill=theme.SURFACE,
+            outline="",
+        )
+        corner.create_arc(
+            (0 if relx == 0 else -r),
+            (0 if rely == 0 else -r),
+            (2 * r if relx == 0 else r),
+            (2 * r if rely == 0 else r),
+            start=start,
+            extent=90,
+            style="arc",
+            outline=line,
+            width=theme.HAIRLINE,
+        )
+        corner.place(relx=relx, rely=rely, anchor=anchor)
+        tk.Misc.lift(corner)
+
+
 def state_color(state: str) -> str:
     """列表、册页、状态字共用这一处颜色。"""
     if state == "已消失":
@@ -36,8 +100,8 @@ def state_color(state: str) -> str:
     return theme.MUTED
 
 
-class FlatButton(tk.Frame):
-    """普通 / ghost / accent。按下后松开且指针仍在按钮内才执行。"""
+class FlatButton(tk.Canvas):
+    """普通 / ghost / accent，圆角 6 自绘。按下后松开且指针仍在按钮内才执行。"""
 
     def __init__(
         self,
@@ -60,41 +124,33 @@ class FlatButton(tk.Frame):
         self._hover = False
         self._pressed = False
         self._active = False
-        self._base_bg = base_bg or theme.BG
+        self._focused = False
+        self._base_bg = base_bg or _parent_bg(master, theme.BG)
         self._hover_fg = hover_fg
         self._text = text
+        self._fg = theme.INK
+        self._anchor = anchor
         self._font = theme.font_cjk(theme.TYPE_CAPTION if ghost else theme.TYPE_BODY)
         padx = text_padx if text_padx is not None else (theme.GHOST_X if ghost else theme.BTN_X)
         self._padx = padx
-        pady = 3 if ghost else 8
+        height = fixed_h if fixed_h is not None else theme.TOUCH_MIN
         super().__init__(
             master,
+            width=_text_width(text, self._font, master) + padx * 2 + 2,
+            height=height,
+            bg=self._base_bg,
+            bd=0,
+            highlightthickness=0,
             cursor="hand2",
             takefocus=True,
-            highlightthickness=theme.HAIRLINE,
-            highlightcolor=theme.ACCENT,
         )
-        self._label = tk.Label(
-            self,
-            text=text,
-            font=self._font,
-            padx=padx,
-            pady=pady,
-            anchor=anchor,
-            takefocus=False,
-        )
-        self._label.pack(fill="both", expand=True)
-        if fixed_h is not None:
-            self.pack_propagate(False)
-            self.grid_propagate(False)
-            self.configure(height=fixed_h, width=_text_width(text, self._font, self) + padx * 2 + 2)
-        for widget in (self, self._label):
-            widget.bind("<ButtonPress-1>", self._press)
-            widget.bind("<ButtonRelease-1>", self._release)
-            widget.bind("<Enter>", self._in)
-            widget.bind("<Leave>", self._out)
-        self.bind("<FocusIn>", lambda _event: self._paint())
-        self.bind("<FocusOut>", lambda _event: self._paint())
+        self.bind("<ButtonPress-1>", self._press)
+        self.bind("<ButtonRelease-1>", self._release)
+        self.bind("<Enter>", self._in)
+        self.bind("<Leave>", self._out)
+        self.bind("<Configure>", lambda _event: self._paint())
+        self.bind("<FocusIn>", self._focus_in)
+        self.bind("<FocusOut>", self._focus_out)
         self.bind("<Return>", self._key_activate)
         self.bind("<space>", self._key_activate)
         self._paint()
@@ -102,15 +158,19 @@ class FlatButton(tk.Frame):
     def configure(self, cnf=None, **kw):  # type: ignore[override]
         if cnf:
             kw.update(cnf)
-        label_kw = {}
-        for key in ("text", "fg", "foreground", "font"):
+        if "text" in kw:
+            self._text = kw.pop("text")
+            kw.setdefault(
+                "width", _text_width(self._text, self._font, self) + self._padx * 2 + 2
+            )
+        for key in ("fg", "foreground"):
             if key in kw:
-                label_kw[key] = kw.pop(key)
-        if "text" in label_kw:
-            self._text = label_kw["text"]
+                self._fg = kw.pop(key)
+        if "font" in kw:
+            self._font = kw.pop("font")
         result = super().configure(**kw) if kw else None
-        if label_kw and hasattr(self, "_label"):
-            self._label.configure(**label_kw)
+        if hasattr(self, "_text"):
+            self._paint()
         return result
 
     config = configure
@@ -119,17 +179,17 @@ class FlatButton(tk.Frame):
         if key == "text":
             return self._text
         if key in ("fg", "foreground"):
-            return self._label.cget("fg")
+            return self._fg
         return super().cget(key)
 
     def set_enabled(self, enabled: bool) -> None:
         self._enabled = bool(enabled)
         cursor = "hand2" if self._enabled else ""
-        self.configure(takefocus=self._enabled, cursor=cursor)
-        self._label.configure(cursor=cursor)
+        super().configure(takefocus=self._enabled, cursor=cursor)
         if not self._enabled:
             self._hover = False
             self._pressed = False
+            self._focused = False
             try:
                 if self.focus_get() is self:
                     self.master.focus_set()
@@ -166,10 +226,39 @@ class FlatButton(tk.Frame):
         return (theme.SELECT if self._hover else theme.SURFACE), theme.INK
 
     def _paint(self) -> None:
+        if not hasattr(self, "_text"):
+            return
+        width = max(int(super().cget("width")), 1)
+        height = max(int(super().cget("height")), 1)
         bg, fg = self._colors()
+        self._fg = fg
         border = theme.LINE if (not self._accent and not self._ghost) else bg
-        super().configure(bg=bg, highlightbackground=border)
-        self._label.configure(bg=bg, fg=fg)
+        if self._focused and self._enabled:
+            border = theme.ACCENT
+        self.delete("all")
+        super().configure(bg=self._base_bg)
+        _rounded_rect(
+            self, 0.5, 0.5, width - 0.5, height - 0.5, theme.RADIUS_CONTROL,
+            fill=bg, outline=border, width=theme.HAIRLINE,
+        )
+        if self._anchor == "w":
+            self.create_text(
+                self._padx, height / 2, text=self._text, font=self._font,
+                fill=fg, anchor="w",
+            )
+        else:
+            self.create_text(
+                width / 2, height / 2, text=self._text, font=self._font,
+                fill=fg, anchor="center",
+            )
+
+    def _focus_in(self, _event=None) -> None:
+        self._focused = True
+        self._paint()
+
+    def _focus_out(self, _event=None) -> None:
+        self._focused = False
+        self._paint()
 
     def _in(self, _event=None) -> None:
         if self._enabled:
@@ -217,8 +306,8 @@ class FlatButton(tk.Frame):
             self._paint()
 
 
-class Chip(tk.Frame):
-    """过滤芯片。文案由派生计数写入，开关不改变描边厚度。"""
+class Chip(tk.Canvas):
+    """过滤芯片，圆角 6 自绘。文案由派生计数写入，开关不改变描边厚度。"""
 
     def __init__(
         self,
@@ -235,31 +324,26 @@ class Chip(tk.Frame):
         self._prefix = prefix
         self._text = text
         self._dim = False
+        self._focused = False
+        self._base_bg = _parent_bg(master, theme.BG)
         self._font = theme.font_cjk(theme.TYPE_CAPTION)
+        height = fixed_h if fixed_h is not None else theme.TOUCH_MIN
         super().__init__(
             master,
+            width=_text_width(text, self._font, master) + theme.CHIP_X * 2 + 2,
+            height=height,
+            bg=self._base_bg,
+            bd=0,
+            highlightthickness=0,
             cursor="hand2",
             takefocus=True,
-            highlightthickness=theme.HAIRLINE,
-            highlightbackground=theme.LINE,
-            highlightcolor=theme.ACCENT,
         )
-        self._label = tk.Label(
-            self,
-            text=text,
-            font=self._font,
-            padx=theme.CHIP_X,
-            takefocus=False,
-        )
-        self._label.pack(fill="both", expand=True)
-        if fixed_h is not None:
-            self.pack_propagate(False)
-            self.grid_propagate(False)
-            self.configure(height=fixed_h, width=self._want_width())
-        for widget in (self, self._label):
-            widget.bind("<Button-1>", self._toggle)
+        self.bind("<Button-1>", self._toggle)
         self.bind("<Return>", self._toggle)
         self.bind("<space>", self._toggle)
+        self.bind("<Configure>", lambda _event: self._paint())
+        self.bind("<FocusIn>", self._focus_in)
+        self.bind("<FocusOut>", self._focus_out)
         variable.trace_add("write", lambda *_args: self._paint())
         self._paint()
 
@@ -270,15 +354,13 @@ class Chip(tk.Frame):
         if key == "text":
             return self._text
         if key in ("fg", "foreground"):
-            return self._label.cget("fg")
+            return self._colors()[1]
         return super().cget(key)
 
     def set_count(self, count: int) -> None:
         self._text = f"{self._prefix} · {count}"
         self._dim = count == 0
-        self._label.configure(text=self._text)
-        if not self.pack_propagate():
-            self.configure(width=self._want_width())
+        super().configure(width=self._want_width())
         self._paint()
 
     def _toggle(self, _event=None) -> str:
@@ -288,16 +370,38 @@ class Chip(tk.Frame):
             self._cmd()
         return "break"
 
+    def _colors(self) -> tuple[str, str]:
+        if bool(self._var.get()):
+            return theme.ACCENT, theme.ON_ACCENT
+        if self._dim:
+            return theme.SURFACE, theme.FAINT
+        return theme.SURFACE, theme.MUTED
+
     def _paint(self) -> None:
-        on = bool(self._var.get())
-        if on:
-            bg, fg = theme.ACCENT, theme.ON_ACCENT
-        elif self._dim:
-            bg, fg = theme.SURFACE, theme.FAINT
-        else:
-            bg, fg = theme.SURFACE, theme.MUTED
-        super().configure(bg=bg)
-        self._label.configure(bg=bg, fg=fg)
+        if not hasattr(self, "_text"):
+            return
+        width = max(int(super().cget("width")), 1)
+        height = max(int(super().cget("height")), 1)
+        bg, fg = self._colors()
+        border = theme.ACCENT if (self._focused or bool(self._var.get())) else theme.LINE
+        self.delete("all")
+        super().configure(bg=self._base_bg)
+        _rounded_rect(
+            self, 0.5, 0.5, width - 0.5, height - 0.5, theme.RADIUS_CONTROL,
+            fill=bg, outline=border, width=theme.HAIRLINE,
+        )
+        self.create_text(
+            width / 2, height / 2, text=self._text, font=self._font,
+            fill=fg, anchor="center",
+        )
+
+    def _focus_in(self, _event=None) -> None:
+        self._focused = True
+        self._paint()
+
+    def _focus_out(self, _event=None) -> None:
+        self._focused = False
+        self._paint()
 
 
 class Hairline(tk.Frame):
@@ -308,7 +412,7 @@ class Hairline(tk.Frame):
 
 
 class SearchField(tk.Frame):
-    """等高搜索框。清空位常驻，显隐不改变框宽。"""
+    """等高搜索框，圆角 6。清空位常驻，显隐不改变框宽。"""
 
     def __init__(
         self,
@@ -319,12 +423,14 @@ class SearchField(tk.Frame):
         *,
         fixed_h: Optional[int] = None,
     ) -> None:
-        super().__init__(
-            master,
-            bg=theme.SURFACE,
-            highlightthickness=theme.HAIRLINE,
-            highlightbackground=theme.LINE,
+        self._base_bg = _parent_bg(master, theme.BG)
+        self._border = theme.LINE
+        super().__init__(master, bg=self._base_bg, highlightthickness=0, bd=0)
+        self._bg_canvas = tk.Canvas(
+            self, bg=self._base_bg, bd=0, highlightthickness=0, takefocus=False
         )
+        self._bg_canvas.place(x=0, y=0, relwidth=1, relheight=1)
+        self.bind("<Configure>", lambda _event: self._paint_border())
         self._var = textvariable
         self._on = on_change
         self._on_escape = on_escape
@@ -336,7 +442,7 @@ class SearchField(tk.Frame):
             fg=theme.FAINT,
             font=theme.font_cjk(theme.TYPE_CAPTION),
             padx=theme.CHIP_GAP,
-        ).pack(side="left")
+        ).pack(side="left", padx=(theme.RADIUS_CONTROL, 0), pady=theme.HAIRLINE)
         self.entry = tk.Entry(
             self,
             textvariable=textvariable,
@@ -349,7 +455,7 @@ class SearchField(tk.Frame):
             width=theme.SEARCH_W,
             highlightthickness=0,
         )
-        self.entry.pack(side="left", fill="both", expand=True)
+        self.entry.pack(side="left", fill="both", expand=True, pady=theme.HAIRLINE)
         self._clear = tk.Label(
             self,
             text="",
@@ -359,13 +465,13 @@ class SearchField(tk.Frame):
             width=2,
             anchor="center",
         )
-        self._clear.pack(side="right", fill="y")
+        self._clear.pack(side="right", fill="y", padx=(0, theme.RADIUS_CONTROL), pady=theme.HAIRLINE)
         self._clear.bind("<Button-1>", lambda _event: self.clear())
         self._clear.bind("<Enter>", lambda _event: self._clear_hover(True))
         self._clear.bind("<Leave>", lambda _event: self._clear_hover(False))
         self.entry.bind("<Escape>", self._escape)
-        self.entry.bind("<FocusIn>", lambda _event: self.configure(highlightbackground=theme.ACCENT))
-        self.entry.bind("<FocusOut>", lambda _event: self.configure(highlightbackground=theme.LINE))
+        self.entry.bind("<FocusIn>", lambda _event: self._set_border(theme.ACCENT))
+        self.entry.bind("<FocusOut>", lambda _event: self._set_border(theme.LINE))
         textvariable.trace_add("write", self._on_write)
         self._sync_clear()
         if fixed_h is not None:
@@ -374,6 +480,24 @@ class SearchField(tk.Frame):
             self.pack_propagate(False)
             self.grid_propagate(False)
             self.configure(height=fixed_h, width=width)
+        self._paint_border()
+
+    def _set_border(self, color: str) -> None:
+        self._border = color
+        self._paint_border()
+
+    def _paint_border(self) -> None:
+        if not hasattr(self, "_bg_canvas"):
+            return
+        width = max(self.winfo_width(), int(self.cget("width") or 1), 1)
+        height = max(self.winfo_height(), int(self.cget("height") or 1), 1)
+        self._bg_canvas.delete("all")
+        _rounded_rect(
+            self._bg_canvas, 0.5, 0.5, width - 0.5, height - 0.5,
+            theme.RADIUS_CONTROL, fill=theme.SURFACE, outline=self._border,
+            width=theme.HAIRLINE,
+        )
+        tk.Misc.lower(self._bg_canvas)
 
     def _on_write(self, *_args) -> None:
         try:
