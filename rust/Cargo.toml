@@ -1,0 +1,31 @@
+[package]
+name = "traydex"
+version = "0.0.3"
+edition = "2021"
+license = "MIT"
+description = "Traydex 徽目 — 查看 Windows 通知区域记住的图标索引，只删除确认已经不在磁盘上的登记"
+
+[dependencies]
+iced = { version = "0.13", default-features = false, features = ["tiny-skia", "tokio", "image"] }
+thiserror = "2"
+uuid = "1"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_Environment",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+strip = true
