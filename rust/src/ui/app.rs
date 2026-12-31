@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use iced::alignment::{Horizontal, Vertical};
 use iced::keyboard;
@@ -25,6 +25,16 @@ fn search_id() -> text_input::Id {
     text_input::Id::new("traydex-search")
 }
 
+fn clip_chars(s: &str, max_chars: usize) -> String {
+    let mut chars = s.chars();
+    let taken: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{taken}…")
+    } else {
+        taken
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum Message {
     Refresh,
@@ -46,6 +56,7 @@ pub enum Message {
 
 pub struct App {
     items: Vec<TrayRecord>,
+    icon_handles: HashMap<String, image::Handle>,
     filtered_indices: Vec<usize>,
     selected_key: Option<String>,
     filter_text: String,
@@ -60,6 +71,7 @@ impl App {
     pub fn new() -> (Self, Task<Message>) {
         let mut app = Self {
             items: Vec::new(),
+            icon_handles: HashMap::new(),
             filtered_indices: Vec::new(),
             selected_key: None,
             filter_text: String::new(),
@@ -106,22 +118,28 @@ impl App {
         Some(self.generation)
     }
 
-    fn end(&mut self, run_gen: u64) {
-        if run_gen == self.generation {
+    fn end(&mut self, gen: u64) {
+        if gen == self.generation {
             self.busy = false;
         }
     }
 
     fn fail(&mut self, msg: &str) {
         let first = msg.trim().lines().next().unwrap_or("出错");
-        let clipped: String = if first.chars().count() > theme::ERROR_MAX {
-            let mut s: String = first.chars().take(theme::ERROR_MAX - 1).collect();
-            s.push('…');
-            s
-        } else {
-            first.to_string()
-        };
+        let clipped = clip_chars(first, theme::ERROR_MAX);
         self.status = format!("出错：{clipped}");
+    }
+
+    fn rebuild_icon_cache(&mut self) {
+        self.icon_handles.clear();
+        for item in &self.items {
+            if png_size(&item.snapshot).is_some() {
+                self.icon_handles.insert(
+                    item.key.clone(),
+                    image::Handle::from_bytes(item.snapshot.clone()),
+                );
+            }
+        }
     }
 
     fn apply_filter(&mut self) {
@@ -167,18 +185,18 @@ impl App {
     }
 
     fn start_refresh(&mut self) -> Task<Message> {
-        let Some(run_gen) = self.begin() else {
+        let Some(gen) = self.begin() else {
             return Task::none();
         };
         self.status = "正在读取…".to_string();
         Task::perform(
             async move { load_records(&WinRegistry, &WinSysEnv).map_err(|e| e.to_string()) },
-            move |res| Message::Refreshed(run_gen, res),
+            move |res| Message::Refreshed(gen, res),
         )
     }
 
     fn start_delete(&mut self, keys: Vec<String>) -> Task<Message> {
-        let Some(run_gen) = self.begin() else {
+        let Some(gen) = self.begin() else {
             return Task::none();
         };
         self.status = "正在复核…".to_string();
@@ -199,7 +217,7 @@ impl App {
                     Err(err) => Ok((plan, result, None, Some(err.to_string()))),
                 }
             },
-            move |res| Message::Deleted(run_gen, res),
+            move |res| Message::Deleted(gen, res),
         )
     }
 
@@ -259,19 +277,20 @@ impl App {
     pub fn update(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::Refresh => self.start_refresh(),
-            Message::Refreshed(run_gen, res) => {
-                if run_gen != self.generation {
+            Message::Refreshed(gen, res) => {
+                if gen != self.generation {
                     return Task::none();
                 }
                 match res {
                     Ok(items) => {
                         self.items = items;
+                        self.rebuild_icon_cache();
                         self.loaded = true;
                         self.apply_filter();
                     }
                     Err(err) => self.fail(&err),
                 }
-                self.end(run_gen);
+                self.end(gen);
                 Task::none()
             }
             Message::FilterChanged(value) => {
@@ -336,14 +355,15 @@ impl App {
                 }
                 self.start_delete(keys)
             }
-            Message::Deleted(run_gen, res) => {
-                if run_gen != self.generation {
+            Message::Deleted(gen, res) => {
+                if gen != self.generation {
                     return Task::none();
                 }
                 match res {
                     Ok((plan, result, maybe_items, load_err)) => {
                         if let Some(items) = maybe_items {
                             self.items = items;
+                            self.rebuild_icon_cache();
                             self.loaded = true;
                             self.apply_filter();
                         }
@@ -355,7 +375,7 @@ impl App {
                     }
                     Err(err) => self.fail(&format!("没有删掉。\n{err}")),
                 }
-                self.end(run_gen);
+                self.end(gen);
                 Task::none()
             }
             Message::RestartExplorer => {
@@ -367,24 +387,24 @@ impl App {
                 if !confirm_yes_no(APP_TITLE, prompt) {
                     return Task::none();
                 }
-                let Some(run_gen) = self.begin() else {
+                let Some(gen) = self.begin() else {
                     return Task::none();
                 };
                 self.status = "正在重开资源管理器…".to_string();
                 Task::perform(
                     async move { WinShell.restart_explorer().map_err(|e| e.to_string()) },
-                    move |res| Message::ExplorerRestarted(run_gen, res),
+                    move |res| Message::ExplorerRestarted(gen, res),
                 )
             }
-            Message::ExplorerRestarted(run_gen, res) => {
-                if run_gen != self.generation {
+            Message::ExplorerRestarted(gen, res) => {
+                if gen != self.generation {
                     return Task::none();
                 }
                 match res {
                     Ok(()) => self.status = "已重开资源管理器".to_string(),
                     Err(err) => self.fail(&err),
                 }
-                self.end(run_gen);
+                self.end(gen);
                 Task::none()
             }
         }
@@ -400,12 +420,14 @@ impl App {
             text(APP_NAME_ZH)
                 .font(theme::FONT_CJK)
                 .size(theme::TYPE_ROW_NAME)
-                .color(theme::MUTED),
+                .color(theme::MUTED)
+                .shaping(text::Shaping::Advanced),
             Space::with_width(Length::Fill),
-            text(format!("{VERSION}   {APP_TAGLINE}"))
-                .font(theme::FONT_UI)
+            text(format!("v{VERSION}  ·  {APP_TAGLINE}"))
+                .font(theme::FONT_CJK)
                 .size(theme::TYPE_CAPTION)
-                .color(theme::FAINT),
+                .color(theme::FAINT)
+                .shaping(text::Shaping::Advanced),
         ]
         .align_y(Vertical::Bottom)
         .padding(Padding {
@@ -425,14 +447,14 @@ impl App {
                 text("刷新")
                     .font(theme::FONT_CJK)
                     .size(theme::TYPE_BODY)
-                    .color(theme::ON_ACCENT),
+                    .shaping(text::Shaping::Advanced),
             )
             .align_x(Horizontal::Center)
             .align_y(Vertical::Center)
             .height(Length::Fill),
         )
         .height(theme::CONTROL_H)
-        .padding([0.0, 20.0])
+        .padding([0.0, 16.0])
         .style(theme::accent_button)
         .on_press_maybe((!self.busy).then_some(Message::Refresh));
 
@@ -440,25 +462,30 @@ impl App {
             container(
                 text(format!("已消失 · {gone_count}"))
                     .font(theme::FONT_CJK)
-                    .size(theme::TYPE_BODY),
+                    .size(theme::TYPE_CAPTION)
+                    .shaping(text::Shaping::Advanced),
             )
             .align_x(Horizontal::Center)
             .align_y(Vertical::Center)
             .height(Length::Fill),
         )
         .height(theme::CONTROL_H)
-        .padding([0.0, 14.0])
-        .style(theme::chip_button(self.only_gone))
+        .padding([0.0, 12.0])
+        .style(theme::chip_button(self.only_gone, gone_count == 0))
         .on_press(Message::ToggleOnlyGone);
 
-        let search = text_input("筛选名称、路径或标识…", &self.filter_text)
-            .id(search_id())
-            .on_input(Message::FilterChanged)
-            .font(theme::FONT_CJK)
-            .size(theme::TYPE_BODY)
-            .padding([10.0, 12.0])
-            .width(240.0)
-            .style(theme::search_input_style);
+        let search = container(
+            text_input("筛选名称、路径或标识…", &self.filter_text)
+                .id(search_id())
+                .on_input(Message::FilterChanged)
+                .font(theme::FONT_CJK)
+                .size(theme::TYPE_BODY)
+                .padding([7.0, 10.0])
+                .width(236.0)
+                .style(theme::search_input_style),
+        )
+        .height(theme::CONTROL_H)
+        .align_y(Vertical::Center);
 
         let toolbar = row![
             refresh_btn,
@@ -468,7 +495,7 @@ impl App {
             search,
         ]
         .align_y(Vertical::Center)
-        .padding([theme::LAYER_GAP, 0.0]);
+        .padding([theme::TOOL_Y, 0.0]);
 
         let catalog = self.view_catalog();
         let spine = container(Space::with_width(theme::HAIRLINE))
@@ -499,10 +526,11 @@ impl App {
             text(&self.status)
                 .font(theme::FONT_CJK)
                 .size(theme::TYPE_CAPTION)
-                .color(theme::FAINT),
+                .color(theme::FAINT)
+                .shaping(text::Shaping::Advanced),
         )
         .padding(Padding {
-            top: 6.0,
+            top: 4.0,
             right: 0.0,
             bottom: 16.0,
             left: 0.0,
@@ -540,7 +568,8 @@ impl App {
                 text(empty_msg)
                     .font(theme::FONT_CJK)
                     .size(theme::TYPE_BODY)
-                    .color(theme::FAINT),
+                    .color(theme::FAINT)
+                    .shaping(text::Shaping::Advanced),
             )
             .width(Length::Fill)
             .height(Length::Fill)
@@ -558,37 +587,52 @@ impl App {
                 .height(Length::Fill)
                 .style(theme::hairline_style(is_selected));
 
-            let left_text = column![
-                text(&item.name)
-                    .font(if is_selected {
-                        theme::FONT_CJK_BOLD
-                    } else {
-                        theme::FONT_CJK
-                    })
-                    .size(theme::TYPE_ROW_NAME)
-                    .color(theme::INK),
-                text(item.list_pair())
-                    .font(theme::FONT_MONO)
-                    .size(theme::TYPE_CAPTION)
-                    .color(theme::MUTED),
-            ]
-            .spacing(2.0)
-            .width(Length::Fill);
+            let name_display = clip_chars(&item.name, 72);
+            let pair_display = clip_chars(&item.list_pair(), 96);
+
+            let left_text = container(
+                column![
+                    text(name_display)
+                        .font(if is_selected {
+                            theme::FONT_CJK_BOLD
+                        } else {
+                            theme::FONT_CJK
+                        })
+                        .size(theme::TYPE_ROW_NAME)
+                        .color(theme::INK)
+                        .wrapping(text::Wrapping::None)
+                        .shaping(text::Shaping::Advanced),
+                    text(pair_display)
+                        .font(theme::FONT_MONO)
+                        .size(theme::TYPE_MONO)
+                        .color(theme::MUTED)
+                        .wrapping(text::Wrapping::None)
+                        .shaping(text::Shaping::Advanced),
+                ]
+                .spacing(3.0)
+                .width(Length::Fill),
+            )
+            .width(Length::Fill)
+            .clip(true);
 
             let state_label = container(
                 text(item.state.label())
                     .font(theme::FONT_CJK)
                     .size(theme::TYPE_CAPTION)
-                    .color(theme::state_color(item.state)),
+                    .color(theme::state_color(item.state))
+                    .wrapping(text::Wrapping::None)
+                    .shaping(text::Shaping::Advanced),
             )
-            .width(72.0)
+            .width(theme::STATE_COL_W)
             .align_x(Horizontal::Right)
             .align_y(Vertical::Center);
 
+            let left_pad = if is_selected { 17.0 } else { 20.0 };
             let row_content = row![
                 indicator,
-                Space::with_width(20.0),
+                Space::with_width(left_pad),
                 left_text,
+                Space::with_width(12.0),
                 state_label,
                 Space::with_width(16.0),
             ]
@@ -602,14 +646,26 @@ impl App {
                 .on_press(Message::SelectKey(item.key.clone()));
 
             rows_col = rows_col.push(row_btn);
-            rows_col = rows_col.push(
-                container(Space::with_height(theme::HAIRLINE))
-                    .width(Length::Fill)
-                    .style(theme::hairline_style(false)),
-            );
+            if !is_selected {
+                rows_col = rows_col.push(
+                    container(
+                        container(Space::with_height(theme::HAIRLINE))
+                            .width(Length::Fill)
+                            .style(theme::hairline_style(false)),
+                    )
+                    .padding([0.0, 16.0, 0.0, 20.0])
+                    .width(Length::Fill),
+                );
+            }
         }
 
         scrollable(rows_col)
+            .direction(scrollable::Direction::Vertical(
+                scrollable::Scrollbar::new()
+                    .width(theme::SCROLLBAR_W)
+                    .scroller_width(theme::SCROLLBAR_W),
+            ))
+            .style(theme::quiet_scrollable)
             .width(Length::Fill)
             .height(Length::Fill)
             .into()
@@ -621,12 +677,14 @@ impl App {
                 text("未选择")
                     .font(theme::FONT_CJK_BOLD)
                     .size(theme::TYPE_TITLE)
-                    .color(theme::INK),
+                    .color(theme::INK)
+                    .shaping(text::Shaping::Advanced),
                 Space::with_height(8.0),
                 text("从左侧点选一项")
                     .font(theme::FONT_CJK)
                     .size(theme::TYPE_CAPTION)
-                    .color(theme::FAINT),
+                    .color(theme::FAINT)
+                    .shaping(text::Shaping::Advanced),
             ]
             .width(Length::Fill)
             .height(Length::Fill)
@@ -638,17 +696,18 @@ impl App {
                 .font(theme::FONT_CJK_BOLD)
                 .size(theme::TYPE_TITLE)
                 .color(theme::INK)
-                .width(Length::Fill),
+                .width(Length::Fill)
+                .wrapping(text::Wrapping::WordOrGlyph)
+                .shaping(text::Shaping::Advanced),
         ]
         .align_y(Vertical::Top)
         .spacing(theme::TOOL_GAP);
 
-        if png_size(&item.snapshot).is_some() {
-            let handle = image::Handle::from_bytes(item.snapshot.clone());
+        if let Some(handle) = self.icon_handles.get(&item.key) {
             title_row = title_row.push(
-                image(handle)
-                    .width(Length::Fixed(40.0))
-                    .height(Length::Fixed(40.0)),
+                image(handle.clone())
+                    .width(Length::Fixed(36.0))
+                    .height(Length::Fixed(36.0)),
             );
         }
 
@@ -658,15 +717,22 @@ impl App {
             item.path.as_str()
         };
 
-        let meta_scroll = scrollable(
-            text(format!("通知区图标\n{path_display}"))
+        let info_block = column![
+            title_row,
+            Space::with_height(theme::TOOL_GAP),
+            text("通知区图标")
                 .font(theme::FONT_CJK)
                 .size(theme::TYPE_CAPTION)
-                .color(theme::FAINT),
-        )
-        .height(Length::Fill);
-
-        let info_block = column![
+                .color(theme::FAINT)
+                .shaping(text::Shaping::Advanced),
+            Space::with_height(4.0),
+            text(path_display)
+                .font(theme::FONT_CJK)
+                .size(theme::TYPE_CAPTION)
+                .color(theme::MUTED)
+                .wrapping(text::Wrapping::WordOrGlyph)
+                .shaping(text::Shaping::Advanced),
+            Space::with_height(theme::LAYER_GAP),
             container(Space::with_height(theme::HAIRLINE))
                 .width(Length::Fill)
                 .style(theme::hairline_style(false)),
@@ -676,11 +742,13 @@ impl App {
                     .font(theme::FONT_CJK)
                     .size(theme::TYPE_CAPTION)
                     .color(theme::FAINT)
-                    .width(44.0),
+                    .width(40.0)
+                    .shaping(text::Shaping::Advanced),
                 text(item.state.label())
                     .font(theme::FONT_CJK)
                     .size(theme::TYPE_BODY)
-                    .color(theme::state_color(item.state)),
+                    .color(theme::state_color(item.state))
+                    .shaping(text::Shaping::Advanced),
             ]
             .align_y(Vertical::Center),
             Space::with_height(theme::TOOL_GAP),
@@ -689,15 +757,29 @@ impl App {
                     .font(theme::FONT_CJK)
                     .size(theme::TYPE_CAPTION)
                     .color(theme::FAINT)
-                    .width(44.0),
+                    .width(40.0)
+                    .shaping(text::Shaping::Advanced),
                 text(item.identity_text())
                     .font(theme::FONT_MONO)
                     .size(theme::TYPE_MONO_DETAIL)
                     .color(theme::INK)
-                    .width(Length::Fill),
+                    .width(Length::Fill)
+                    .wrapping(text::Wrapping::WordOrGlyph)
+                    .shaping(text::Shaping::Advanced),
             ]
             .align_y(Vertical::Top),
-        ];
+        ]
+        .width(Length::Fill);
+
+        let info_scroll = scrollable(info_block)
+            .direction(scrollable::Direction::Vertical(
+                scrollable::Scrollbar::new()
+                    .width(theme::SCROLLBAR_W)
+                    .scroller_width(theme::SCROLLBAR_W),
+            ))
+            .style(theme::quiet_scrollable)
+            .width(Length::Fill)
+            .height(Length::Fill);
 
         let can_del = item.can_delete() && !self.busy;
         let can_del_gone = gone_count > 0 && !self.busy;
@@ -705,27 +787,30 @@ impl App {
         let btn_gone = button(
             text("删除已消失")
                 .font(theme::FONT_CJK)
-                .size(theme::TYPE_BODY),
+                .size(theme::TYPE_CAPTION)
+                .shaping(text::Shaping::Advanced),
         )
-        .padding([10.0, 0.0])
+        .padding([6.0, 0.0])
         .style(theme::ghost_button(false, can_del_gone))
         .on_press_maybe(can_del_gone.then_some(Message::DeleteGone));
 
         let btn_restart = button(
             text("重开资源管理器")
                 .font(theme::FONT_CJK)
-                .size(theme::TYPE_BODY),
+                .size(theme::TYPE_CAPTION)
+                .shaping(text::Shaping::Advanced),
         )
-        .padding([10.0, 0.0])
+        .padding([6.0, 0.0])
         .style(theme::ghost_button(false, !self.busy))
         .on_press_maybe((!self.busy).then_some(Message::RestartExplorer));
 
         let btn_delete = button(
             text("删除记录")
                 .font(theme::FONT_CJK)
-                .size(theme::TYPE_BODY),
+                .size(theme::TYPE_CAPTION)
+                .shaping(text::Shaping::Advanced),
         )
-        .padding([10.0, 0.0])
+        .padding([6.0, 0.0])
         .style(theme::ghost_button(true, can_del))
         .on_press_maybe(can_del.then_some(Message::DeleteSelected));
 
@@ -736,18 +821,14 @@ impl App {
                 .style(theme::hairline_style(false)),
             Space::with_height(theme::TOOL_GAP),
             row![btn_gone, Space::with_width(theme::SECONDARY_GAP), btn_restart],
+            Space::with_height(4.0),
             row![Space::with_width(Length::Fill), btn_delete],
-        ];
-
-        column![
-            title_row,
-            Space::with_height(theme::TOOL_GAP),
-            meta_scroll,
-            info_block,
-            actions,
         ]
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .into()
+        .width(Length::Fill);
+
+        column![info_scroll, actions]
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
     }
 }

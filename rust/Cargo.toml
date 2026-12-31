@@ -6,7 +6,7 @@ license = "MIT"
 description = "Traydex 徽目 — 查看 Windows 通知区域记住的图标索引，只删除确认已经不在磁盘上的登记"
 
 [dependencies]
-iced = { version = "0.13", default-features = false, features = ["tiny-skia", "tokio", "image"] }
+iced = { version = "0.13", default-features = false, features = ["wgpu", "tiny-skia", "tokio", "image"] }
 thiserror = "2"
 uuid = "1"
 
