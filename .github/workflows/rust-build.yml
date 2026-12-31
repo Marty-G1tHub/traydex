@@ -1,0 +1,51 @@
+name: Build Rust (Windows MSVC)
+
+on:
+  push:
+    branches:
+      - feat/rust-rewrite
+    paths:
+      - "rust/**"
+      - ".github/workflows/rust-build.yml"
+  workflow_dispatch:
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: rust
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Rust (MSVC)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust -> target
+
+      - name: Run unit tests
+        run: cargo test
+
+      - name: Build release binary
+        run: cargo build --release --target x86_64-pc-windows-msvc
+
+      - name: Verify binary & SHA-256
+        shell: pwsh
+        run: |
+          $exe = "target\x86_64-pc-windows-msvc\release\traydex.exe"
+          Get-Item $exe | Select-Object Name, Length
+          Get-FileHash $exe -Algorithm SHA256
+
+      - name: Upload traydex.exe artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: traydex-windows-msvc
+          path: rust/target/x86_64-pc-windows-msvc/release/traydex.exe
+          if-no-files-found: error
