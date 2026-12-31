@@ -653,7 +653,12 @@ impl App {
                             .width(Length::Fill)
                             .style(theme::hairline_style(false)),
                     )
-                    .padding([0.0, 16.0, 0.0, 20.0])
+                    .padding(Padding {
+                        top: 0.0,
+                        right: 16.0,
+                        bottom: 0.0,
+                        left: 20.0,
+                    })
                     .width(Length::Fill),
                 );
             }
